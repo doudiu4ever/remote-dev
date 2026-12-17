@@ -17,6 +17,7 @@ import (
 
 const maxFrame = 64 << 10
 const version = "0.3.0"
+const toolTimeout = 8 * time.Second
 
 func impl(name string) *mcp.Implementation { return &mcp.Implementation{Name: name, Version: version} }
 func tool(name, desc string) *mcp.Tool {
@@ -66,7 +67,7 @@ func worker(ctx context.Context, t mcp.Transport) error {
 }
 
 func dialMCP(ctx context.Context, t mcp.Transport) (*mcp.ClientSession, error) {
-	c := mcp.NewClient(impl("remote-dev-client"), &mcp.ClientOptions{KeepAlive: 15 * time.Second, KeepAliveFailureThreshold: 2})
+	c := mcp.NewClient(impl("remote-dev-client"), nil)
 	handshake, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	return c.Connect(handshake, t, nil)
@@ -74,7 +75,7 @@ func dialMCP(ctx context.Context, t mcp.Transport) (*mcp.ClientSession, error) {
 
 func invoke[T any](ctx context.Context, c *mcp.ClientSession, tool string, params any) (T, error) {
 	var out T
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, toolTimeout)
 	defer cancel()
 	res, err := c.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: params})
 	if err != nil {
@@ -122,6 +123,17 @@ type link struct {
 	session *mcp.ClientSession
 }
 
+func (l *link) probe(ctx context.Context) error {
+	p, err := check(ctx, l.session)
+	if err != nil {
+		return err
+	}
+	if p.Instance != l.Instance || p.OS != l.OS || p.Arch != l.Arch {
+		return errors.New("worker identity changed")
+	}
+	return nil
+}
+
 func (r *registry) gateway() *mcp.Server {
 	s := mcp.NewServer(impl("remote-dev-gateway"), nil)
 	mcp.AddTool(s, tool("list_hosts", "List authenticated online development targets, sorted by host name."),
@@ -134,8 +146,7 @@ func (r *registry) gateway() *mcp.Server {
 			if l == nil {
 				return nil, status{}, errors.New("unknown or offline host")
 			}
-			p, err := check(ctx, l.session)
-			if err != nil || p.Instance != l.Instance || p.OS != l.OS || p.Arch != l.Arch || r.get(in.Host) != l {
+			if l.probe(ctx) != nil || r.get(in.Host) != l {
 				return nil, status{}, errors.New("target disconnected or response invalid, request was not replayed")
 			}
 			return nil, l.status, nil

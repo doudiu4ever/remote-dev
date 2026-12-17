@@ -230,6 +230,19 @@ func (r *registry) list() inventory {
 	return out
 }
 
+// ClientSession.Close waits for outstanding RPCs. Retain the underlying
+// connection so we can interrupt a stuck pipe or socket write before that wait.
+type workerTransport struct {
+	mcp.Transport
+	conn mcp.Connection
+}
+
+func (t *workerTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	c, err := t.Transport.Connect(ctx)
+	t.conn = c
+	return c, err
+}
+
 // expected is set by the SSH dialer. A reverse connection needs both a
 // verified certificate and an explicit, still-active reverse session.
 func (r *registry) attach(name string, expected *hubSession, t mcp.Transport) error {
@@ -264,12 +277,14 @@ func (r *registry) attach(name string, expected *hubSession, t mcp.Transport) er
 			s.info.State = "waiting"
 		}
 	}()
-	cs, err := dialMCP(s.ctx, t)
+	transport := &workerTransport{Transport: t}
+	cs, err := dialMCP(s.ctx, transport)
 	if err != nil {
 		return err
 	}
 	defer cs.Close()
-	stop := context.AfterFunc(s.ctx, func() { cs.Close() })
+	defer transport.conn.Close()
+	stop := context.AfterFunc(s.ctx, func() { transport.conn.Close() })
 	defer stop()
 	p, err := check(s.ctx, cs)
 	if err != nil {
@@ -283,8 +298,52 @@ func (r *registry) attach(name string, expected *hubSession, t mcp.Transport) er
 	r.seq++
 	gen := r.seq
 	s.info.State, s.info.Generation, s.info.OS, s.info.Arch = "online", gen, p.OS, p.Arch
-	s.live = &link{status{name, s.info.Route, gen, p.Instance, p.OS, p.Arch}, cs}
+	live := &link{status{name, s.info.Route, gen, p.Instance, p.OS, p.Arch}, cs}
+	s.live = live
 	r.mu.Unlock()
 	log.Printf("online host=%s generation=%d", name, gen)
-	return cs.Wait()
+	return live.wait(s.ctx)
+}
+
+// MCP 2026-07-28 removed ping. Probe the exact Worker connection we published,
+// so a late timeout can never close a replacement route. attach owns Close.
+func (l *link) wait(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() { done <- l.session.Wait() }()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	failures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-done:
+			return err
+		case <-ticker.C:
+			err := l.heartbeat(ctx)
+			if err == nil {
+				failures = 0
+				continue
+			}
+			failures++
+			if failures == 2 && ctx.Err() == nil {
+				return fmt.Errorf("worker %s missed two heartbeats: %w", l.Host, err)
+			}
+		}
+	}
+}
+
+// The SDK checks the context before writing, but a write already in progress
+// can outlive it. At most two probes can be stuck before attach closes the wire.
+func (l *link) heartbeat(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- l.probe(ctx) }()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

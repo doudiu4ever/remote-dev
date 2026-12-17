@@ -29,6 +29,8 @@ make build
 make test
 ```
 
+在支持用户和网络命名空间、veth 和 nftables 的 Linux 上，可另运行 `make test-nat`。它从当前源码临时构建本机程序，在隔离网络中验证反向连接、静默断网和重拨。依赖与实测范围见[验证记录](docs/validation.md#本机隔离-nat-回归)。
+
 ## 2. 创建 Hub
 
 开发机首次运行 `init`，一次性登记允许反向连接的设备名。使用新的私有目录，不要把证书加入 Git。命令不会覆盖已有目录。
@@ -110,6 +112,7 @@ remote-dev session close ID
 活动状态包括 `waiting`、`connecting`、`online` 和 `retrying`。结束状态包括 `closed` 和 `failed`。同一主机只允许一个活动授权。结束后重开会产生不同 ID，旧 ID 不影响新会话。
 
 - SSH 首次接入失败时会话结束。成功上线后若网络中断，Hub 会在 1、2、4 秒后逐步退避重试，最长间隔 30 秒。
+- 从当前源码构建的 Hub 每 15 秒探测一次在线 Worker，单次超时 8 秒。一次成功会清零连续失败次数。连续两次失败后，Hub 断开这条连接，按对应的连接方式处理。网络持续缓慢也可能触发断开。
 - 反向连接意外中断后会话回到 `waiting`。目标机重新运行 `reverse` 可复用原会话，新连接的代次递增。
 - Hub 重启清空动态会话及历史。启动参数 `hub --ssh build=build-box` 会在每次启动时新建指定的 SSH 会话。升级时需使用新版程序重启 Hub。
 
