@@ -1,0 +1,267 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/crypto/ssh"
+)
+
+// This disposable SSH fixture accepts a single session on loopback. It never
+// executes commands. Only the exact production worker request selects the probe.
+func fixture(ctx context.Context, dir string) (string, error) {
+	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostKey)
+	if err != nil {
+		return "", err
+	}
+	clientPub, clientKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	want, err := ssh.NewPublicKey(clientPub)
+	if err != nil {
+		return "", err
+	}
+	block, err := ssh.MarshalPrivateKey(clientKey, "remote-dev")
+	if err != nil {
+		return "", err
+	}
+	if err = os.WriteFile(filepath.Join(dir, "sshkey"), pem.EncodeToMemory(block), 0600); err != nil {
+		return "", err
+	}
+	conf := &ssh.ServerConfig{PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		if meta.User() == "tester" && bytes.Equal(want.Marshal(), key.Marshal()) {
+			return nil, nil
+		}
+		return nil, errors.New("unrecognized demo key")
+	}}
+	conf.AddHostKey(hostSigner)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	context.AfterFunc(ctx, func() { l.Close() })
+	port := l.Addr().(*net.TCPAddr).Port
+	kh := fmt.Sprintf("[127.0.0.1]:%d %s", port, ssh.MarshalAuthorizedKey(hostSigner.PublicKey()))
+	if err = os.WriteFile(filepath.Join(dir, "known_hosts"), []byte(kh), 0600); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "ssh.conf")
+	cfg := fmt.Sprintf("Host demo-ssh\n  Hostname 127.0.0.1\n  User tester\n  Port %d\n  IdentityFile %s/sshkey\n  IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile %s/known_hosts\n  GlobalKnownHostsFile /dev/null\n", port, dir, dir)
+	if err = os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		return "", err
+	}
+	go func() {
+		raw, err := l.Accept()
+		l.Close()
+		if err != nil {
+			return
+		}
+		defer raw.Close()
+		end := context.AfterFunc(ctx, func() { raw.Close() })
+		defer end()
+		c, channels, reqs, err := ssh.NewServerConn(raw, conf)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		go ssh.DiscardRequests(reqs)
+		incoming, ok := <-channels
+		if !ok || incoming.ChannelType() != "session" {
+			return
+		}
+		ch, requests, err := incoming.Accept()
+		if err != nil {
+			return
+		}
+		defer ch.Close()
+		for req := range requests {
+			var data struct{ Command string }
+			if req.Type != "exec" || ssh.Unmarshal(req.Payload, &data) != nil || data.Command != workerCommand {
+				req.Reply(false, nil)
+				continue
+			}
+			req.Reply(true, nil)
+			go ssh.DiscardRequests(requests)
+			worker(ctx, stream(ch))
+			return
+		}
+	}()
+	return path, nil
+}
+
+func waitFor(ctx context.Context, r *registry, name string, up bool) error {
+	for (r.get(name) != nil) != up {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for %s online=%t: %w", name, up, ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func demo(parent context.Context) error {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		return errors.New("demo requires the OpenSSH client on the development machine")
+	}
+	dir, err := os.MkdirTemp("/tmp", "remote-dev-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	ctx, stop := context.WithTimeout(parent, 30*time.Second)
+	defer stop()
+	keys := filepath.Join(dir, "keys")
+	if err := initKeys(keys, []string{"edge"}); err != nil {
+		return err
+	}
+	config, err := fixture(ctx, dir)
+	if err != nil {
+		return err
+	}
+	hubDir := filepath.Join(keys, "hub")
+	h, err := startHub(ctx, hubDir, "127.0.0.1:0", config, forwards{"build": "demo-ssh"})
+	if err != nil {
+		return err
+	}
+	defer h.close()
+	edge, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "edge", Reverse: true}})
+	if err != nil {
+		return err
+	}
+	startReverse := func() context.CancelFunc {
+		child, cancel := context.WithCancel(ctx)
+		go func() { reverse(child, filepath.Join(keys, "edge"), h.ingress.Addr().String()) }()
+		return cancel
+	}
+	cut := startReverse()
+	defer cut()
+	for _, host := range []string{"build", "edge"} {
+		if err := waitFor(ctx, h.r, host, true); err != nil {
+			return err
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	// Use a separate process as the Agent would, through the actual stdio adapter.
+	cmd := exec.CommandContext(ctx, exe, "mcp", "-dir", hubDir)
+	cmd.Stderr = os.Stderr
+	session, err := dialMCP(ctx, &mcp.CommandTransport{Command: cmd, TerminateDuration: time.Second})
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	tools, err := session.ListTools(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if len(tools.Tools) != 2 {
+		return errors.New("unexpected gateway surface")
+	}
+	inv, err := invoke[inventory](ctx, session, "list_hosts", empty{})
+	if err != nil {
+		return err
+	}
+	if len(inv.Hosts) != 2 {
+		return errors.New("expected two hosts")
+	}
+	seen := map[string]status{}
+	for _, host := range []string{"build", "edge"} {
+		v, err := invoke[status](ctx, session, "probe", target{host})
+		if err != nil {
+			return err
+		}
+		if v.Host != host || v.Route != map[string]string{"build": "direct-ssh", "edge": "reverse-mtls"}[host] {
+			return errors.New("route mismatch")
+		}
+		seen[host] = v
+		fmt.Printf("PASS %s via %s  %s/%s  generation=%d\n", host, v.Route, v.OS, v.Arch, v.Generation)
+	}
+	if seen["build"].Instance == seen["edge"].Instance {
+		return errors.New("target identities collided")
+	}
+	cut()
+	if err := waitFor(ctx, h.r, "edge", false); err != nil {
+		return err
+	}
+	if _, err := invoke[status](ctx, session, "probe", target{"edge"}); err == nil {
+		return errors.New("offline target was routed")
+	}
+	alive, err := invoke[status](ctx, session, "probe", target{"build"})
+	if err != nil || alive != seen["build"] {
+		return errors.New("other target was affected")
+	}
+	fmt.Println("PASS offline target rejected, other route unaffected")
+	again := startReverse()
+	defer again()
+	if err := waitFor(ctx, h.r, "edge", true); err != nil {
+		return err
+	}
+	after, err := invoke[status](ctx, session, "probe", target{"edge"})
+	if err != nil || after.Generation <= seen["edge"].Generation || after.Instance == seen["edge"].Instance {
+		return errors.New("reconnect failed")
+	}
+	fmt.Println("PASS reconnected inside the original MCP session, new generation", after.Generation)
+	if _, err := admin(ctx, hubDir, adminRequest{Operation: "close", ID: edge.Session.ID}); err != nil {
+		return err
+	}
+	if h.r.get("edge") != nil {
+		return errors.New("close left a live route")
+	}
+	fmt.Println("PASS manual close removed the selected session")
+	reopened, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "edge", Reverse: true}})
+	if err != nil {
+		return err
+	}
+	finish := startReverse()
+	defer finish()
+	if err := waitFor(ctx, h.r, "edge", true); err != nil {
+		return err
+	}
+	if _, err := admin(ctx, hubDir, adminRequest{Operation: "close", ID: edge.Session.ID}); err != nil {
+		return err
+	}
+	if _, err := invoke[status](ctx, session, "probe", target{"edge"}); err != nil {
+		return errors.New("stale ID closed new route")
+	}
+	if _, err := admin(ctx, hubDir, adminRequest{Operation: "close", ID: reopened.Session.ID}); err != nil {
+		return err
+	}
+	if v, err := invoke[status](ctx, session, "probe", target{"build"}); err != nil || v != seen["build"] {
+		return errors.New("unrelated SSH session interrupted")
+	}
+	fmt.Println("PASS stale ID ignored, unrelated SSH session still available")
+	active, err := admin(ctx, hubDir, adminRequest{Operation: "list"})
+	if err != nil {
+		return err
+	}
+	if len(active.Sessions) != 1 || active.Sessions[0].Host != "build" {
+		return errors.New("expected only the SSH session to remain")
+	}
+	if _, err := admin(ctx, hubDir, adminRequest{Operation: "close", ID: active.Sessions[0].ID}); err != nil {
+		return err
+	}
+	if inv, err := invoke[inventory](ctx, session, "list_hosts", empty{}); err != nil || len(inv.Hosts) != 0 {
+		return errors.New("SSH close did not clear the last route")
+	}
+	fmt.Println("PASS SSH closed by ID, no online targets left")
+	return nil
+}
