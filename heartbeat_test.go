@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net"
+	"remote-dev/internal/workspace"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -49,7 +50,7 @@ func heartbeatFixture(t *testing.T, route string) (*registry, *silentConn, *link
 	t.Cleanup(func() { a.Close() })
 	t.Cleanup(func() { b.Close() })
 	conn := &silentConn{Conn: a, closed: make(chan struct{})}
-	go worker(t.Context(), stream(b))
+	go worker(t.Context(), stream(b), nil)
 	go r.attach("edge", expected, stream(conn))
 	synctest.Wait()
 	live := r.get("edge")
@@ -128,6 +129,45 @@ func TestHeartbeatBlockedWrite(t *testing.T) {
 		case <-conn.closed:
 		default:
 			t.Fatal("blocked transport was not closed")
+		}
+	})
+}
+
+func TestWorkspaceBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, conn, l := heartbeatFixture(t, reverseRoute)
+		conn.blocked.Store(true)
+		result := make(chan error, 4)
+		for range 4 {
+			go func() {
+				_, err := l.callWorkspace(t.Context(), "read_file", empty{})
+				result <- err
+			}()
+		}
+		synctest.Wait()
+		if len(l.workspaceCalls) != 4 {
+			t.Fatal("expected four blocked calls")
+		}
+		if _, err := l.callWorkspace(t.Context(), "read_file", empty{}); err != workspace.ErrBusy {
+			t.Fatal("blocked calls not bounded", err)
+		}
+		advanceClock(toolTimeout + time.Second)
+		for range 4 {
+			select {
+			case err := <-result:
+				if err != context.DeadlineExceeded {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			default:
+				t.Fatal("workspace call outlived deadline")
+			}
+		}
+		if r.get("edge") != l {
+			t.Fatal("workspace timeout prematurely revoked route")
+		}
+		advanceClock(30 * time.Second)
+		if r.get("edge") != nil || len(l.workspaceCalls) != 0 {
+			t.Fatal("heartbeat failed to release outstanding workspace calls")
 		}
 	})
 }

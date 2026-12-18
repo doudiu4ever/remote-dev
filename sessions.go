@@ -8,11 +8,14 @@ import (
 	"log"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"remote-dev/internal/workspace"
 )
 
 const (
@@ -22,10 +25,11 @@ const (
 )
 
 type openOptions struct {
-	Host    string `json:"host"`
-	SSH     string `json:"ssh,omitempty"`
-	Worker  string `json:"worker,omitempty"`
-	Reverse bool   `json:"reverse,omitempty"`
+	Host    string          `json:"host"`
+	SSH     string          `json:"ssh,omitempty"`
+	Worker  string          `json:"worker,omitempty"`
+	Reverse bool            `json:"reverse,omitempty"`
+	Roots   workspace.Specs `json:"roots,omitempty"`
 }
 
 type sessionInfo struct {
@@ -48,6 +52,7 @@ type hubSession struct {
 	stop     context.CancelFunc
 	attached chan struct{}
 	live     *link
+	sshRoots []string
 }
 
 type registry struct {
@@ -78,7 +83,13 @@ func (h *hub) open(o openOptions) (sessionInfo, error) {
 	}
 	r := h.r
 	info := sessionInfo{ID: rand.Text(), Host: o.Host, Route: directRoute, State: "connecting", Opened: time.Now()}
+	if err := o.Roots.Validate(); err != nil {
+		return zero, err
+	}
 	if o.Reverse {
+		if len(o.Roots) > 0 {
+			return zero, errors.New("supply --root on the reverse Worker")
+		}
 		if !r.enrolled[o.Host] || o.Worker != "" {
 			return zero, errors.New("reverse requires an enrolled host, an enabled listener and no --worker")
 		}
@@ -100,7 +111,7 @@ func (h *hub) open(o openOptions) (sessionInfo, error) {
 		return zero, fmt.Errorf("host already has session %s", prev.info.ID)
 	}
 	ctx, stop := context.WithCancel(h.ctx)
-	s := &hubSession{info: info, ctx: ctx, stop: stop}
+	s := &hubSession{info: info, ctx: ctx, stop: stop, sshRoots: workspace.SortedNames(o.Roots)}
 	r.byHost[o.Host] = s
 	if !o.Reverse {
 		h.wg.Go(func() { h.dialSSH(s, o) })
@@ -111,7 +122,7 @@ func (h *hub) open(o openOptions) (sessionInfo, error) {
 func (h *hub) dialSSH(s *hubSession, o openOptions) {
 	delay := time.Second
 	for s.ctx.Err() == nil {
-		t := sshTransport(s.ctx, h.sshConfig, o.SSH, o.Worker)
+		t := sshTransport(s.ctx, h.sshConfig, o.SSH, o.Worker, o.Roots)
 		err := h.r.attach(o.Host, s, t)
 		if s.ctx.Err() != nil {
 			return
@@ -290,6 +301,9 @@ func (r *registry) attach(name string, expected *hubSession, t mcp.Transport) er
 	if err != nil {
 		return err
 	}
+	if s.info.Route == directRoute && !slices.Equal(s.sshRoots, p.Roots) {
+		return errors.New("SSH worker project aliases differ from the authorized set")
+	}
 	r.mu.Lock()
 	if r.byHost[name] != s || s.ctx.Err() != nil {
 		r.mu.Unlock()
@@ -298,7 +312,11 @@ func (r *registry) attach(name string, expected *hubSession, t mcp.Transport) er
 	r.seq++
 	gen := r.seq
 	s.info.State, s.info.Generation, s.info.OS, s.info.Arch = "online", gen, p.OS, p.Arch
-	live := &link{status{name, s.info.Route, gen, p.Instance, p.OS, p.Arch}, cs}
+	live := &link{
+		status:  status{name, s.info.Route, gen, p.Instance, p.OS, p.Arch},
+		session: cs, workspaces: makeWorkspaces(name, gen, p.Roots),
+		workspaceCalls: make(chan struct{}, 4),
+	}
 	s.live = live
 	r.mu.Unlock()
 	log.Printf("online host=%s generation=%d", name, gen)

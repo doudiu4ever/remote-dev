@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"remote-dev/internal/workspace"
 )
 
 const workerCommand = "./remote-dev worker"
@@ -34,7 +36,7 @@ func (f forwards) Set(v string) error {
 }
 
 // Only the operator can supply SSH aliases. No connection options come from MCP.
-func sshTransport(ctx context.Context, config, alias, worker string) mcp.Transport {
+func sshTransport(ctx context.Context, config, alias, worker string, roots workspace.Specs) mcp.Transport {
 	args := []string{"-T", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=no"}
 	if config != "" {
 		args = append(args, "-F", config)
@@ -43,9 +45,13 @@ func sshTransport(ctx context.Context, config, alias, worker string) mcp.Transpo
 	if worker != "" {
 		command = worker + " worker"
 	}
-	args = append(args, alias, command)
+	args = append(args, alias, command+roots.SSHArgs())
 	cmd := exec.CommandContext(ctx, "ssh", args...)
-	cmd.Stderr = os.Stderr
+	// OpenSSH debug output includes the entire command, including the
+	// operator's project paths. Keep it off the Hub log for authorized roots.
+	if len(roots) == 0 {
+		cmd.Stderr = os.Stderr
+	}
 	return &mcp.CommandTransport{Command: cmd, MaxLineLength: maxFrame, TerminateDuration: time.Second}
 }
 
@@ -174,7 +180,7 @@ func startHub(parent context.Context, dir, listen, config string, sshHosts forwa
 	return h, nil
 }
 
-func reverse(ctx context.Context, dir, to string) error {
+func reverse(ctx context.Context, dir, to string, specs workspace.Specs) error {
 	cfg, _, err := identity(dir, false)
 	if err != nil {
 		return err
@@ -186,7 +192,7 @@ func reverse(ctx context.Context, dir, to string) error {
 	}
 	defer c.Close()
 	// The TLS dialer is the MCP server. The first MCP message comes from the hub.
-	return worker(ctx, stream(c))
+	return worker(ctx, stream(c), specs)
 }
 
 func localConn(ctx context.Context, dir string) (net.Conn, error) {

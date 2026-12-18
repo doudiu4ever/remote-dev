@@ -2,11 +2,9 @@
 
 Linux 下的远程开发连接工具。开发机运行一个 Hub，通过 SSH 连接可达目标，也能接收内网 Worker 主动建立的 mTLS 连接。Agent 只配置一次本地 stdio MCP 服务。
 
-**0.3.0 调研结论**　已在 amd64 和 arm64 两台 Linux 实机上验证双向建联、多机路由、断线恢复和按 ID 关闭会话。两台机器交换接入方式后，同一个 Codex 会话仍能探测两端。实测使用可路由的私网，公网与内网之间的 NAT 场景尚待验证。
+**0.4.0 只读工作区**　用 CLI 或 MCP 浏览目录、分段读取文件、搜索代码。每台主机可以授权多个项目。已在两台 Linux 实机上交换 SSH 与反向 mTLS 接入方式验证，真实公网 NAT 仍待验证。远程编辑、命令执行、交互式调试、自动安装和生产级证书轮换仍在设计中。
 
-当前原型通过 CLI 创建、查看和关闭会话，MCP 仅提供 `list_hosts`、`probe` 两个只读工具。远程文件编辑、命令执行、交互式调试、自动安装和生产级证书轮换仍在设计中。
-
-[架构与后续规划](docs/architecture.md) · [验证记录](docs/validation.md)
+[只读工作区用法](#7-只读工作区) · [架构与后续规划](docs/architecture.md) · [验证记录](docs/validation.md)
 
 **断开指定会话**　开发机上执行 `remote-dev session list`，找到目标主机的 `id`，然后执行 `remote-dev session close <ID>`。将 `<ID>` 换成实际值。排障和日常开发使用同一种会话，没有自动到期时间。手动关闭只影响选中的会话，Hub 不会重连它。
 
@@ -20,7 +18,7 @@ export REMOTE_DEV_DIR="$PWD/keys/hub"
 remote-dev demo
 ```
 
-`demo` 使用本机回环网络、临时证书和一次性 SSH 测试服务，要求开发机已安装 OpenSSH 客户端。演示覆盖双向接入、断线重接、主动关闭和旧 ID 隔离。无需模型账号，不修改现有 SSH 配置。远端直接使用其架构的单个二进制，不需要 Go、Python 或 Node.js。
+`demo` 使用本机回环网络、临时证书和一次性 SSH 测试服务，要求开发机已安装 OpenSSH 客户端。演示从同一个 MCP 会话读取两个临时项目，验证断线重接、旧工作区失效、主动关闭和旧 ID 隔离。无需模型账号，不修改现有 SSH 配置。远端直接使用其架构的单个二进制，不需要 Go、Python 或 Node.js。
 
 从源码构建需要 Go 1.26、Make 和首次下载依赖的网络或模块缓存。竞态检查还需本机支持 cgo。
 
@@ -128,4 +126,63 @@ command = "/opt/remote-dev/bin/amd64/remote-dev"
 args = ["mcp", "--dir", "/home/dev/remote-dev/keys/hub"]
 ```
 
-让 Agent 调用 `list_hosts`，再分别对每个目标调用 `probe`。会话创建和关闭后重新查询即可，无需重启 Agent。MCP 接口不提供管理操作。CLI 和 MCP 仅报告在线设备的路由、架构、操作系统、实例和连接代次。
+让 Agent 调用 `list_hosts`，再分别对每个目标调用 `probe`。会话创建和关闭后重新查询即可，无需重启 Agent。MCP 接口不提供管理操作。未授权目录的主机可探测，项目列表为空。
+
+## 7. 只读工作区
+
+先在开发机和目标机使用 0.4.0 程序。按上文启动 Hub 和准备凭据。每个主机名只能开启一个活动会话，修改 SSH 授权前先按 ID 关闭旧会话。
+
+**选择授权范围。** 同一 Hub 下受信账号的所有 Agent 都能读取授权目录中的普通文件，包括隐藏文件、环境配置、Git 历史和私钥。请使用低权限账号，只授权需要的项目。项目内的挂载点和硬链接也属于可访问范围。避免授权系统目录、凭据目录或不可信挂载。远端内容只作数据处理。
+
+### 授权目录
+
+SSH 在开发机打开会话时传入目标机上的绝对路径。
+
+```bash
+remote-dev session open --host build --ssh build-box \
+  --root api=/srv/api --root web=/srv/web
+```
+
+反向连接先由开发机执行 `remote-dev session open --host edge-a --reverse`，再由目标机运行以下命令。将 `HUB_ADDRESS` 替换为开发机的可达地址。
+
+```bash
+remote-dev reverse --dir ./keys/edge-a --to HUB_ADDRESS:9443 \
+  --root api=/srv/api --root web=/srv/web
+```
+
+项目别名以小写字母开头，可包含小写字母、数字和连字符，最长 31 字符。每台主机最多 32 个别名。SSH 管理请求总大小上限为 8192 字节。请使用已存在的规范目录绝对路径，路径各层均需为真实目录。如果项目入口是软链接，请先核对其实际目录并直接授权。Worker 通过 Linux 的 `/proc/self/fd` 打开已固定的目录。别名重复或目录打不开时授权失败。SSH 启动采用支持单引号的 POSIX 风格登录 shell。授权项目时，Hub 不转发 SSH 子进程的标准错误，以免调试输出打印项目路径。排障时可先单独验证登录及目标目录权限。Hub 的 `--ssh` 启动预设仍只用于探测。反向授权随 Worker 启动参数生效，变更时重启 Worker。
+
+### 命令行
+
+主机上线后在开发机执行。以下示例假设 api 项目有 src/main.go。
+
+```bash
+remote-dev roots --host build
+remote-dev ls --host build --root api --path src --limit 20
+remote-dev read --host build --root api --path src/main.go --start-line 1 --end-line 50
+remote-dev search --host build --root api --path src --query '^func ' \
+  --regex --ignore-case --glob '*.go' --context 2 --limit 10
+```
+
+### MCP
+
+1. 通过 `list_hosts` 确认目标，调用 `list_roots({"host":"build"})` 获取别名。
+2. 调用 `open_workspace({"host":"build","root":"api"})`，保存响应中的 `workspace`。CLI 在每次操作时自动执行此步。
+3. 将下列示例中的 HANDLE 换成该值。可附加匹配的 host。工作区随连接失效，重连后重新列出项目并打开。不要继续使用旧游标和旧偏移量。
+
+| 工具 | 参数示例 |
+| --- | --- |
+| `list_dir` | `{"workspace":"HANDLE","path":"src","limit":20}` |
+| `read_file` | `{"workspace":"HANDLE","path":"src/main.go","start_line":1,"end_line":50}` |
+| `search_code` | `{"workspace":"HANDLE","query":"func ","glob":"*.go","context":2}` |
+
+### 读取和续页规则
+
+返回 JSON 中的 `host`、`generation`、`root` 和 `workspace` 标识本次操作目标，`data` 是结果。路径使用 UTF-8 和项目相对路径，目录默认 `.`，支持 `./go.mod` 和 `src/` 等写法。禁止绝对路径和 `..` 路径段。可直接读取指向项目内文件的相对软链接。目录列表显示软链接类型，递归搜索跳过遇到的软链接和特殊文件。
+
+- **目录与搜索**　按文件系统顺序返回，每页默认最多 100 条，`limit` 取 1 至 200。响应接近大小上限或扫描时间较长时提前分页。只要 `data.next_cursor` 存在，即便本页无命中，也要用相同参数加 `--cursor TOKEN`（MCP 的 `cursor`）继续。游标只能使用一次，闲置 2 分钟后失效。过期或响应丢失时重新开始。目录中的非 UTF-8 文件名和获取属性时已消失的目录项计入 `skipped_entries`。
+- **读取**　行号从 1 开始，两端均包含。起始行与字节偏移量互斥，即使偏移量为 0 也只能选一种。每次最多 8192 原始字节，可用 `--limit` 调低。存在 `data.next_offset` 时，移除 `--start-line`，保留 `--end-line`，用 `--offset N`（MCP 的 `offset`）从该字节继续。根据每块 `encoding` 解读 `content`。二进制和无法完整表示为 UTF-8 的块使用 Base64。需要原始字节时可指定 `--base64`，每块单独解码后拼接。
+- **限行续读**　指定结束行且有后续块时，若文件未变，可把 `data.next_cursor` 作为临时书签传回。例如上一块的 `next_offset` 为 8192、结束行为 50，续读时使用 `--offset 8192 --end-line 50 --cursor TOKEN`，将 TOKEN 换成书签。MCP 对应参数为 `offset`、`end_line` 和 `cursor`。每次使用最新书签。省略书签、书签已用过或失效时，Worker 会重新统计偏移量之前的换行。文件可能改动时，请丢弃旧书签和偏移，从所需起始行重新读取。
+- **搜索**　默认逐行、区分大小写、按字面匹配。可启用 Go 正则和忽略大小写，对应 MCP 的 `regex`、`ignore_case`。查询最长 1024 字节，`glob` 按文件名匹配，`context` 为每侧 0 至 5 行。每个可返回的命中行只出现一次。单条命中经 JSON 转义后超过一页的容量时，先从距离命中最远的上下文开始逐行移除，再按需缩短摘要，优先保留匹配文本。裁短时带 `truncated`。如果连完整路径和行号等必要字段都放不下，该命中行计入 `skipped_lines`，搜索继续。首 8 KiB 内含 NUL 或存在起始于该范围的非法 UTF-8 序列时，默认按二进制跳过整个文件。跨边界的字符会检查到字符结尾。检查每页的 `skipped_files` 和 `skipped_lines`，它们包括无法访问的条目、超过递归深度限制的子目录，超过 1 MiB 或非文本的行，以及正则匹配工作量超限的行。对正则或忽略大小写的搜索，在编译前估算正则展开规模，超过 8192 时拒绝查询。如果行字节数乘以估算值超过 16,777,216，则跳过该行并计数。可以改用区分大小写的字面搜索减少跳过。需要完整内容时用 `read_file` 分段读取。
+
+分页期间文件可能变化，结果不提供快照一致性。读取或搜索时发现权限或项目发生变化，请重新核对目标并重新发起操作。

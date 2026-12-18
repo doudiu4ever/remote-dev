@@ -42,7 +42,7 @@ func TestAdminLifecycle(t *testing.T) {
 	attempt := func() error {
 		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		err := reverse(probe, filepath.Join(root, "one"), h.ingress.Addr().String())
+		err := reverse(probe, filepath.Join(root, "one"), h.ingress.Addr().String(), nil)
 		if probe.Err() != nil {
 			t.Fatalf("reverse connection not refused in time: %v", probe.Err())
 		}
@@ -60,7 +60,7 @@ func TestAdminLifecycle(t *testing.T) {
 		t.Fatal("duplicate session accepted")
 	}
 	done := make(chan error, 1)
-	go func() { done <- reverse(ctx, filepath.Join(root, "one"), h.ingress.Addr().String()) }()
+	go func() { done <- reverse(ctx, filepath.Join(root, "one"), h.ingress.Addr().String(), nil) }()
 	until(t, ctx, h, "one", true)
 	online := action(adminRequest{Operation: "show", ID: first.ID}).Session
 	if online.State != "online" || online.Generation == 0 {
@@ -103,7 +103,7 @@ func TestCloseOnlySelectedSession(t *testing.T) {
 		if host == "one" {
 			selected = info.ID
 		}
-		go reverse(ctx, filepath.Join(root, host), h.ingress.Addr().String())
+		go reverse(ctx, filepath.Join(root, host), h.ingress.Addr().String(), nil)
 		until(t, ctx, h, host, true)
 	}
 	stable := h.r.get("two")
@@ -175,7 +175,7 @@ func TestCloseWhileWaitingForReconnect(t *testing.T) {
 	}
 	workerCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	go reverse(workerCtx, filepath.Join(root, "one"), h.ingress.Addr().String())
+	go reverse(workerCtx, filepath.Join(root, "one"), h.ingress.Addr().String(), nil)
 	until(t, ctx, h, "one", true)
 	stop()
 	until(t, ctx, h, "one", false)
@@ -188,7 +188,7 @@ func TestCloseWhileWaitingForReconnect(t *testing.T) {
 	}
 	attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := reverse(attempt, filepath.Join(root, "one"), h.ingress.Addr().String()); err == nil || attempt.Err() != nil {
+	if err := reverse(attempt, filepath.Join(root, "one"), h.ingress.Addr().String(), nil); err == nil || attempt.Err() != nil {
 		t.Fatal("closed session must reject reconnect")
 	}
 }

@@ -16,11 +16,13 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/crypto/ssh"
+
+	"remote-dev/internal/workspace"
 )
 
 // This disposable SSH fixture accepts a single session on loopback. It never
 // executes commands. Only the exact production worker request selects the probe.
-func fixture(ctx context.Context, dir string) (string, error) {
+func fixture(ctx context.Context, dir string, projects workspace.Specs) (string, error) {
 	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", err
@@ -92,13 +94,13 @@ func fixture(ctx context.Context, dir string) (string, error) {
 		defer ch.Close()
 		for req := range requests {
 			var data struct{ Command string }
-			if req.Type != "exec" || ssh.Unmarshal(req.Payload, &data) != nil || data.Command != workerCommand {
+			if req.Type != "exec" || ssh.Unmarshal(req.Payload, &data) != nil || data.Command != workerCommand+projects.SSHArgs() {
 				req.Reply(false, nil)
 				continue
 			}
 			req.Reply(true, nil)
 			go ssh.DiscardRequests(requests)
-			worker(ctx, stream(ch))
+			worker(ctx, stream(ch), projects)
 			return
 		}
 	}()
@@ -131,23 +133,37 @@ func demo(parent context.Context) error {
 	if err := initKeys(keys, []string{"edge"}); err != nil {
 		return err
 	}
-	config, err := fixture(ctx, dir)
+	projects := make(map[string]workspace.Specs)
+	for _, host := range []string{"build", "edge"} {
+		project := filepath.Join(dir, host)
+		if err := os.Mkdir(project, 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(project, "target.txt"), []byte(host+"\n"), 0600); err != nil {
+			return err
+		}
+		projects[host] = workspace.Specs{"demo": project}
+	}
+	config, err := fixture(ctx, dir, projects["build"])
 	if err != nil {
 		return err
 	}
 	hubDir := filepath.Join(keys, "hub")
-	h, err := startHub(ctx, hubDir, "127.0.0.1:0", config, forwards{"build": "demo-ssh"})
+	h, err := startHub(ctx, hubDir, "127.0.0.1:0", config, nil)
 	if err != nil {
 		return err
 	}
 	defer h.close()
+	if _, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "build", SSH: "demo-ssh", Roots: projects["build"]}}); err != nil {
+		return err
+	}
 	edge, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "edge", Reverse: true}})
 	if err != nil {
 		return err
 	}
 	startReverse := func() context.CancelFunc {
 		child, cancel := context.WithCancel(ctx)
-		go func() { reverse(child, filepath.Join(keys, "edge"), h.ingress.Addr().String()) }()
+		go func() { reverse(child, filepath.Join(keys, "edge"), h.ingress.Addr().String(), projects["edge"]) }()
 		return cancel
 	}
 	cut := startReverse()
@@ -173,7 +189,7 @@ func demo(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(tools.Tools) != 2 {
+	if len(tools.Tools) != 7 {
 		return errors.New("unexpected gateway surface")
 	}
 	inv, err := invoke[inventory](ctx, session, "list_hosts", empty{})
@@ -184,6 +200,7 @@ func demo(parent context.Context) error {
 		return errors.New("expected two hosts")
 	}
 	seen := map[string]status{}
+	var old workspace.ReadInput
 	for _, host := range []string{"build", "edge"} {
 		v, err := invoke[status](ctx, session, "probe", target{host})
 		if err != nil {
@@ -191,6 +208,18 @@ func demo(parent context.Context) error {
 		}
 		if v.Host != host || v.Route != map[string]string{"build": "direct-ssh", "edge": "reverse-mtls"}[host] {
 			return errors.New("route mismatch")
+		}
+		w, err := invoke[handleInfo](ctx, session, "open_workspace", openRoot{host, "demo"})
+		if err != nil {
+			return err
+		}
+		in := workspace.ReadInput{Location: workspace.Location{Workspace: w.Workspace, Path: "target.txt"}}
+		file, err := invoke[result[workspace.FileChunk]](ctx, session, "read_file", in)
+		if err != nil || file.Host != host || file.Generation != v.Generation || file.Data.Content != host+"\n" {
+			return fmt.Errorf("workspace read failed for %s: %v", host, err)
+		}
+		if host == "edge" {
+			old = in
 		}
 		seen[host] = v
 		fmt.Printf("PASS %s via %s  %s/%s  generation=%d\n", host, v.Route, v.OS, v.Arch, v.Generation)
@@ -219,7 +248,10 @@ func demo(parent context.Context) error {
 	if err != nil || after.Generation <= seen["edge"].Generation || after.Instance == seen["edge"].Instance {
 		return errors.New("reconnect failed")
 	}
-	fmt.Println("PASS reconnected inside the original MCP session, new generation", after.Generation)
+	if _, err := invoke[result[workspace.FileChunk]](ctx, session, "read_file", old); err == nil {
+		return errors.New("old workspace survived reconnect")
+	}
+	fmt.Println("PASS both projects read via MCP, old workspace invalid after reconnect, generation", after.Generation)
 	if _, err := admin(ctx, hubDir, adminRequest{Operation: "close", ID: edge.Session.ID}); err != nil {
 		return err
 	}

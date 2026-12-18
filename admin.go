@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"remote-dev/internal/workspace"
 )
 
 // Management is available only on the private, local admin socket. The MCP
@@ -78,6 +80,9 @@ func admin(ctx context.Context, dir string, req adminRequest) (adminResponse, er
 	if err := c.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
 		return out, err
 	}
+	if workspace.EncodedSize(req) > 8192 {
+		return out, errors.New("session request exceeds 8192 bytes")
+	}
 	if err = json.NewEncoder(c).Encode(req); err != nil {
 		return out, err
 	}
@@ -99,11 +104,13 @@ func sessionCLI(ctx context.Context, args []string) error {
 	args = args[1:]
 	fs := flag.NewFlagSet("session "+op, flag.ContinueOnError)
 	req := adminRequest{Operation: op}
+	var roots rootFlags
 	var dir string
 	var timeout time.Duration
 	fs.StringVar(&dir, "dir", os.Getenv("REMOTE_DEV_DIR"), "Hub private directory (REMOTE_DEV_DIR)")
 	switch op {
 	case "open":
+		roots.register(fs)
 		fs.StringVar(&req.Open.Host, "host", "", "unique host name")
 		fs.StringVar(&req.Open.SSH, "ssh", "", "OpenSSH alias")
 		fs.StringVar(&req.Open.Worker, "worker", "", "absolute remote path to remote-dev")
@@ -125,6 +132,10 @@ func sessionCLI(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if roots.err != nil {
+		return roots.err
+	}
+	req.Open.Roots = roots.specs
 	if dir == "" {
 		return errors.New("pass --dir or set REMOTE_DEV_DIR")
 	}

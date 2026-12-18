@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"remote-dev/internal/workspace"
 )
 
 const maxFrame = 64 << 10
-const version = "0.3.0"
+const version = "0.4.0"
 const toolTimeout = 8 * time.Second
 
 func impl(name string) *mcp.Implementation { return &mcp.Implementation{Name: name, Version: version} }
@@ -37,17 +39,23 @@ type challenge struct {
 	Nonce string `json:"nonce"`
 }
 type reply struct {
-	Nonce    string `json:"nonce"`
-	Instance string `json:"instance"`
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
+	Nonce    string   `json:"nonce"`
+	Instance string   `json:"instance"`
+	OS       string   `json:"os"`
+	Arch     string   `json:"arch"`
+	Roots    []string `json:"roots,omitempty"`
 }
 
 var tokenPattern = regexp.MustCompile("^[A-Za-z0-9]{20,64}$")
 var platformPattern = regexp.MustCompile("^[a-z0-9_]{1,24}$")
 
 // The probe deliberately exposes no caller-selected path, executable, address or port.
-func worker(ctx context.Context, t mcp.Transport) error {
+func worker(ctx context.Context, t mcp.Transport, specs workspace.Specs) error {
+	roots, err := workspace.OpenRoots(specs)
+	if err != nil {
+		return err
+	}
+	defer roots.Close()
 	s := mcp.NewServer(impl("remote-dev-worker"), nil)
 	id := rand.Text()
 	var probed atomic.Bool
@@ -57,9 +65,17 @@ func worker(ctx context.Context, t mcp.Transport) error {
 				return nil, reply{}, errors.New("invalid challenge")
 			}
 			probed.Store(true)
-			return nil, reply{in.Nonce, id, runtime.GOOS, runtime.GOARCH}, nil
+			return nil, reply{in.Nonce, id, runtime.GOOS, runtime.GOARCH, workspace.SortedNames(roots)}, nil
 		})
-	err := s.Run(ctx, t)
+	if len(roots) > 0 {
+		slots := make(chan struct{}, 4)
+		pages := workspace.NewPageStore()
+		defer pages.Close()
+		workerTool(s, roots, slots, "read_file", new(workspace.Reader).ReadFile)
+		workerTool(s, roots, slots, "list_dir", pages.ListDir)
+		workerTool(s, roots, slots, "search_code", pages.Search)
+	}
+	err = s.Run(ctx, t)
 	if !probed.Load() && ctx.Err() == nil {
 		return errors.New("connection ended before the initial probe; check host authorization and session status")
 	}
@@ -77,11 +93,19 @@ func invoke[T any](ctx context.Context, c *mcp.ClientSession, tool string, param
 	var out T
 	ctx, cancel := context.WithTimeout(ctx, toolTimeout)
 	defer cancel()
+	if workspace.EncodedSize(params) > maxFrame-1024 {
+		return out, workspace.ErrTooLarge
+	}
 	res, err := c.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: params})
 	if err != nil {
 		return out, err
 	}
 	if res.IsError {
+		if tool != "echo_probe" && len(res.Content) == 1 {
+			if t, ok := res.Content[0].(*mcp.TextContent); ok {
+				return out, errors.New(t.Text)
+			}
+		}
 		return out, fmt.Errorf("MCP tool %s rejected the request", tool)
 	}
 	b, err := json.Marshal(res.StructuredContent)
@@ -97,6 +121,14 @@ func check(ctx context.Context, c *mcp.ClientSession) (reply, error) {
 	out, err := invoke[reply](ctx, c, "echo_probe", challenge{nonce})
 	if err != nil {
 		return reply{}, err
+	}
+	if len(out.Roots) > 32 {
+		return reply{}, errors.New("too many project aliases")
+	}
+	for i, name := range out.Roots {
+		if !validName.MatchString(name) || i > 0 && out.Roots[i-1] >= name {
+			return reply{}, errors.New("invalid project aliases")
+		}
 	}
 	if out.Nonce != nonce || !tokenPattern.MatchString(out.Instance) || !platformPattern.MatchString(out.Arch) || !platformPattern.MatchString(out.OS) {
 		return reply{}, errors.New("bad probe response")
@@ -120,7 +152,9 @@ type inventory struct {
 }
 type link struct {
 	status
-	session *mcp.ClientSession
+	session        *mcp.ClientSession
+	workspaces     map[string]handleInfo
+	workspaceCalls chan struct{}
 }
 
 func (l *link) probe(ctx context.Context) error {
@@ -151,5 +185,6 @@ func (r *registry) gateway() *mcp.Server {
 			}
 			return nil, l.status, nil
 		})
+	r.workspaceTools(s)
 	return s
 }

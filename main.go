@@ -1,4 +1,4 @@
-// remote-dev is a read-only transport experiment. No remote command or file tool is exposed.
+// remote-dev connects Linux targets and exposes authorized read-only projects.
 package main
 
 import (
@@ -14,15 +14,17 @@ import (
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"remote-dev/internal/workspace"
 )
 
 const usage = `remote-dev ` + version + `   Linux SSH and reverse mTLS sessions
   remote-dev demo
   remote-dev init    -dir ./keys -hosts edge-a,edge-b
   remote-dev hub     -dir ./keys/hub [-listen 127.0.0.1:9443 | off] [-ssh build=dev-alias] [-ssh-config PATH]
-  remote-dev reverse -dir ./keys/edge-a -to 127.0.0.1:9443
+  remote-dev reverse -dir ./keys/edge-a -to 127.0.0.1:9443 [--root api=/srv/api]
   export REMOTE_DEV_DIR=./keys/hub
-  remote-dev session open --host build --ssh my-alias [--worker /opt/remote-dev]
+  remote-dev session open --host build --ssh my-alias [--worker /opt/remote-dev] [--root api=/srv/api]
   remote-dev session open --host edge-a --reverse
   remote-dev session list [--all]
   remote-dev session show ID
@@ -30,9 +32,13 @@ const usage = `remote-dev ` + version + `   Linux SSH and reverse mTLS sessions
   remote-dev session close ID
   remote-dev list    -dir ./keys/hub
   remote-dev probe   -dir ./keys/hub -host edge-a
+  remote-dev roots   --host NAME
+  remote-dev ls      --host NAME --root ALIAS [--path DIR] [--limit N] [--cursor TOKEN]
+  remote-dev read    --host NAME --root ALIAS --path FILE [--start-line N] [--end-line N] [--offset N] [--limit BYTES] [--base64]
+  remote-dev search  --host NAME --root ALIAS --query TEXT [--path DIR] [--regex] [--ignore-case] [--glob PATTERN] [--context N] [--limit N] [--cursor TOKEN]
   remote-dev mcp     -dir ./keys/hub
   remote-dev worker  (stdio, started via SSH)
-The two MCP tools list_hosts and probe are read-only. No install or auto-start.`
+All MCP tools are read-only. Repeat --root to authorize multiple directories.`
 
 func main() {
 	log.SetFlags(log.Ltime)
@@ -43,6 +49,24 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+// flag prints the full argument when a Value rejects it. Defer root errors
+// until after parsing, so paths never appear in flag diagnostics.
+type rootFlags struct {
+	specs workspace.Specs
+	err   error
+}
+
+func (r *rootFlags) register(fs *flag.FlagSet) {
+	r.specs = make(workspace.Specs)
+	fs.Func("root", "authorized project alias=/absolute/directory, repeatable", func(v string) error {
+		if r.err == nil {
+			r.err = r.specs.Add(v)
+		}
+		return nil
+	})
+}
+
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		fmt.Println(usage)
@@ -59,8 +83,23 @@ func run(ctx context.Context, args []string) error {
 	if op == "demo" && len(args) == 1 {
 		return demo(ctx)
 	}
-	if op == "worker" && len(args) == 1 {
-		return worker(ctx, &mcp.StdioTransport{MaxLineLength: maxFrame})
+	if op == "roots" || op == "ls" || op == "read" || op == "search" {
+		return workspaceCLI(ctx, op, args[1:])
+	}
+	var roots rootFlags
+	if op == "worker" {
+		fs := flag.NewFlagSet(op, flag.ContinueOnError)
+		roots.register(fs)
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if roots.err != nil {
+			return roots.err
+		}
+		if fs.NArg() != 0 {
+			return errors.New(usage)
+		}
+		return worker(ctx, &mcp.StdioTransport{MaxLineLength: maxFrame}, roots.specs)
 	}
 	var dir, hosts, host, listen, to, config string
 	ss := forwards{}
@@ -78,6 +117,7 @@ func run(ctx context.Context, args []string) error {
 	case "init":
 		fs.StringVar(&hosts, "hosts", "edge", "comma-separated reverse host names")
 	case "reverse":
+		roots.register(fs)
 		fs.StringVar(&to, "to", "", "hub host:port")
 	case "probe":
 		fs.StringVar(&host, "host", "", "online target")
@@ -87,6 +127,9 @@ func run(ctx context.Context, args []string) error {
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if roots.err != nil {
+		return roots.err
 	}
 	if dir == "" || fs.NArg() != 0 {
 		return errors.New(usage)
@@ -117,7 +160,7 @@ func run(ctx context.Context, args []string) error {
 		if to == "" {
 			return errors.New("missing -to")
 		}
-		return reverse(ctx, dir, to)
+		return reverse(ctx, dir, to, roots.specs)
 	case "mcp":
 		return stdio(ctx, dir)
 	}
