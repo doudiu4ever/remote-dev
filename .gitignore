@@ -6,3 +6,8 @@
 *.pem
 *.sock
 *.test
+
+*.invite
+authority.json
+device.json
+devices.json

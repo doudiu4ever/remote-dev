@@ -9,19 +9,24 @@ import (
 	"io"
 	"regexp"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"remote-dev/internal/release"
 	"remote-dev/internal/workspace"
 )
 
 const maxFrame = 64 << 10
-const version = "0.4.0"
+
+var version = "0.5.0"
+
 const toolTimeout = 8 * time.Second
 
 func impl(name string) *mcp.Implementation { return &mcp.Implementation{Name: name, Version: version} }
+
 func tool(name, desc string) *mcp.Tool {
 	return &mcp.Tool{Name: name, Description: desc, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
 }
@@ -30,56 +35,91 @@ func tool(name, desc string) *mcp.Tool {
 type borrowedWriter struct{ io.Writer }
 
 func (borrowedWriter) Close() error { return nil }
+
 func stream(c io.ReadWriteCloser) mcp.Transport {
 	return &mcp.IOTransport{Reader: c, Writer: borrowedWriter{c}, MaxLineLength: maxFrame}
 }
 
 type empty struct{}
+
 type challenge struct {
 	Nonce string `json:"nonce"`
 }
+
 type reply struct {
-	Nonce    string   `json:"nonce"`
-	Instance string   `json:"instance"`
-	OS       string   `json:"os"`
-	Arch     string   `json:"arch"`
-	Roots    []string `json:"roots,omitempty"`
+	Nonce    string `json:"nonce"`
+	Instance string `json:"instance"`
+	OS       string `json:"os"`
+	Arch     string `json:"arch"`
+	Version  string `json:"version"`
+	Hash     string `json:"hash"`
+	Trial    bool   `json:"trial"`
 }
 
 var tokenPattern = regexp.MustCompile("^[A-Za-z0-9]{20,64}$")
 var platformPattern = regexp.MustCompile("^[a-z0-9_]{1,24}$")
 
 // The probe deliberately exposes no caller-selected path, executable, address or port.
-func worker(ctx context.Context, t mcp.Transport, specs workspace.Specs) error {
-	roots, err := workspace.OpenRoots(specs)
-	if err != nil {
-		return err
-	}
-	defer roots.Close()
+func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 	s := mcp.NewServer(impl("remote-dev-worker"), nil)
 	id := rand.Text()
 	var probed atomic.Bool
-	mcp.AddTool(s, tool("echo_probe", "Return an opaque challenge, a per-start identifier and the Go platform."),
+	mcp.AddTool(s, tool("echo_probe", "Verify one worker instance."),
 		func(_ context.Context, _ *mcp.CallToolRequest, in challenge) (*mcp.CallToolResult, reply, error) {
 			if !tokenPattern.MatchString(in.Nonce) {
 				return nil, reply{}, errors.New("invalid challenge")
 			}
 			probed.Store(true)
-			return nil, reply{in.Nonce, id, runtime.GOOS, runtime.GOARCH, workspace.SortedNames(roots)}, nil
+			return nil, reply{in.Nonce, id, runtime.GOOS, runtime.GOARCH, version, runningDigest(), remote != nil && remote.trial}, nil
 		})
-	if len(roots) > 0 {
-		slots := make(chan struct{}, 4)
-		pages := workspace.NewPageStore()
-		defer pages.Close()
-		workerTool(s, roots, slots, "read_file", new(workspace.Reader).ReadFile)
-		workerTool(s, roots, slots, "list_dir", pages.ListDir)
-		workerTool(s, roots, slots, "search_code", pages.Search)
+	w := &projects{pages: workspace.NewPageStore()}
+	defer w.close()
+	mcp.AddTool(s, &mcp.Tool{Name: "configure", Description: "Replace the authorized projects."}, w.configure)
+	slots := make(chan struct{}, 4)
+	workerTool(s, w, slots, "read_file", new(workspace.Reader).ReadFile)
+	workerTool(s, w, slots, "list_dir", w.pages.ListDir)
+	workerTool(s, w, slots, "search_code", w.pages.Search)
+	if remote != nil {
+		remote.register(s)
 	}
-	err = s.Run(ctx, t)
+	err := s.Run(ctx, t)
 	if !probed.Load() && ctx.Err() == nil {
-		return errors.New("connection ended before the initial probe; check host authorization and session status")
+		return errors.New("connection ended before the initial probe")
 	}
 	return err
+}
+
+type configuration struct {
+	Grant string          `json:"grant"`
+	Roots workspace.Specs `json:"roots,omitempty"`
+}
+
+type configured struct {
+	Grant    string   `json:"grant"`
+	Roots    []string `json:"roots"`
+	Rejected bool     `json:"rejected"`
+}
+
+type projects struct {
+	mu    sync.RWMutex
+	roots workspace.Directories
+	grant string
+	pages *workspace.PageStore
+}
+
+func (w *projects) close() { w.mu.Lock(); defer w.mu.Unlock(); w.roots.Close(); w.pages.Close() }
+
+func (w *projects) configure(_ context.Context, _ *mcp.CallToolRequest, in configuration) (*mcp.CallToolResult, configured, error) {
+	roots, err := workspace.OpenRoots(in.Roots)
+	if err != nil {
+		return nil, configured{Rejected: true, Roots: []string{}}, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pages.Reset()
+	w.roots.Close()
+	w.roots, w.grant = roots, in.Grant
+	return nil, configured{in.Grant, workspace.SortedNames(roots), false}, nil
 }
 
 func dialMCP(ctx context.Context, t mcp.Transport) (*mcp.ClientSession, error) {
@@ -122,13 +162,11 @@ func check(ctx context.Context, c *mcp.ClientSession) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	if len(out.Roots) > 32 {
-		return reply{}, errors.New("too many project aliases")
+	if err := release.CheckVersion(out.Version); err != nil {
+		return reply{}, err
 	}
-	for i, name := range out.Roots {
-		if !validName.MatchString(name) || i > 0 && out.Roots[i-1] >= name {
-			return reply{}, errors.New("invalid project aliases")
-		}
+	if len(out.Hash) != 64 {
+		return reply{}, errors.New("invalid worker digest")
 	}
 	if out.Nonce != nonce || !tokenPattern.MatchString(out.Instance) || !platformPattern.MatchString(out.Arch) || !platformPattern.MatchString(out.OS) {
 		return reply{}, errors.New("bad probe response")
@@ -139,6 +177,7 @@ func check(ctx context.Context, c *mcp.ClientSession) (reply, error) {
 type target struct {
 	Host string `json:"host" jsonschema:"Exact online host name from list_hosts"`
 }
+
 type status struct {
 	Host       string `json:"host"`
 	Route      string `json:"route"`
@@ -147,10 +186,37 @@ type status struct {
 	OS         string `json:"os"`
 	Arch       string `json:"arch"`
 }
-type inventory struct {
-	Hosts []status `json:"hosts"`
+
+type hostPage struct {
+	Cursor string `json:"cursor,omitempty" jsonschema:"Pass next_cursor to continue after the last host"`
 }
+
+type inventory struct {
+	Hosts      []status `json:"hosts"`
+	NextCursor string   `json:"next_cursor,omitempty"`
+}
+
+func allHosts(ctx context.Context, c *mcp.ClientSession) (inventory, error) {
+	out := inventory{Hosts: []status{}}
+	var page hostPage
+	for {
+		resp, err := invoke[inventory](ctx, c, "list_hosts", page)
+		if err != nil {
+			return inventory{}, err
+		}
+		out.Hosts = append(out.Hosts, resp.Hosts...)
+		if resp.NextCursor == "" {
+			return out, nil
+		}
+		if resp.NextCursor <= page.Cursor {
+			return inventory{}, errors.New("invalid inventory cursor")
+		}
+		page.Cursor = resp.NextCursor
+	}
+}
+
 type link struct {
+	grant string
 	status
 	session        *mcp.ClientSession
 	workspaces     map[string]handleInfo
@@ -170,9 +236,19 @@ func (l *link) probe(ctx context.Context) error {
 
 func (r *registry) gateway() *mcp.Server {
 	s := mcp.NewServer(impl("remote-dev-gateway"), nil)
-	mcp.AddTool(s, tool("list_hosts", "List authenticated online development targets, sorted by host name."),
-		func(context.Context, *mcp.CallToolRequest, empty) (*mcp.CallToolResult, inventory, error) {
-			return nil, r.list(), nil
+	mcp.AddTool(s, tool("list_hosts", "List authenticated online development targets in name order. Repeat with next_cursor as cursor while present."),
+		func(_ context.Context, _ *mcp.CallToolRequest, page hostPage) (*mcp.CallToolResult, inventory, error) {
+			out := r.list()
+			for len(out.Hosts) > 0 && out.Hosts[0].Host <= page.Cursor {
+				out.Hosts = out.Hosts[1:]
+			}
+			// Leave space for both MCP's JSON result and its text representation.
+			const pageSize = 64
+			if len(out.Hosts) > pageSize {
+				out.Hosts = out.Hosts[:pageSize]
+				out.NextCursor = out.Hosts[pageSize-1].Host
+			}
+			return nil, out, nil
 		})
 	mcp.AddTool(s, tool("probe", "Verify an MCP round trip to the specified target. Returns its platform and connection generation."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in target) (*mcp.CallToolResult, status, error) {

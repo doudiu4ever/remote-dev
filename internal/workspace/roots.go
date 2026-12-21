@@ -41,16 +41,6 @@ func (r Specs) Validate() error {
 	return nil
 }
 
-// SSH passes a single command string to the login shell. Quote each complete
-// argument, including embedded single quotes. No MCP input reaches this code.
-func (r Specs) SSHArgs() string {
-	var b strings.Builder
-	for _, name := range SortedNames(r) {
-		fmt.Fprintf(&b, " --root '%s=%s'", name, strings.ReplaceAll(r[name], "'", "'\\''"))
-	}
-	return b.String()
-}
-
 func SortedNames[T any](m map[string]T) []string {
 	names := make([]string, 0, len(m))
 	for name := range m {

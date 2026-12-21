@@ -90,6 +90,7 @@ func (r *registry) workspaceTools(s *mcp.Server) {
 }
 
 type workerRequest[T any] struct {
+	Grant string `json:"grant"`
 	Root  string `json:"root"`
 	Input T      `json:"input"`
 }
@@ -165,7 +166,7 @@ func forwardTool[I interface{ Where() workspace.Location }, O any](s *mcp.Server
 			if err != nil {
 				return nil, zero, err
 			}
-			raw, err := l.callWorkspace(ctx, name, workerRequest[I]{w.Root, in})
+			raw, err := l.callWorkspace(ctx, name, workerRequest[I]{l.grant, w.Root, in})
 			if r.get(w.Host) != l {
 				return nil, zero, errors.New("workspace disconnected; open it again")
 			}
@@ -184,12 +185,14 @@ func forwardTool[I interface{ Where() workspace.Location }, O any](s *mcp.Server
 		})
 }
 
-func workerTool[I any, O any](s *mcp.Server, roots workspace.Directories, slots chan struct{}, name string, fn func(context.Context, *os.Root, I) (O, error)) {
+func workerTool[I any, O any](s *mcp.Server, w *projects, slots chan struct{}, name string, fn func(context.Context, *os.Root, I) (O, error)) {
 	mcp.AddTool(s, projectTool[workerRequest[I]](name, "Read an authorized project."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in workerRequest[I]) (*mcp.CallToolResult, O, error) {
 			var zero O
-			root := roots[in.Root]
-			if root == nil {
+			w.mu.RLock()
+			defer w.mu.RUnlock()
+			root := w.roots[in.Root]
+			if root == nil || in.Grant != w.grant {
 				return nil, zero, workspace.ErrAccess
 			}
 			select {

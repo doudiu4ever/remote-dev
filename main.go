@@ -7,29 +7,37 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
-	"strings"
+	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"remote-dev/internal/workspace"
 )
 
-const usage = `remote-dev ` + version + `   Linux SSH and reverse mTLS sessions
-  remote-dev demo
-  remote-dev init    -dir ./keys -hosts edge-a,edge-b
-  remote-dev hub     -dir ./keys/hub [-listen 127.0.0.1:9443 | off] [-ssh build=dev-alias] [-ssh-config PATH]
-  remote-dev reverse -dir ./keys/edge-a -to 127.0.0.1:9443 [--root api=/srv/api]
-  export REMOTE_DEV_DIR=./keys/hub
-  remote-dev session open --host build --ssh my-alias [--worker /opt/remote-dev] [--root api=/srv/api]
-  remote-dev session open --host edge-a --reverse
+var usage = `remote-dev ` + version + `  Linux device manager and read-only MCP
+  remote-dev demo | version
+  remote-dev init --dir DIR [--cert-ttl 720h]
+  export REMOTE_DEV_DIR=DIR
+  remote-dev hub [--listen 127.0.0.1:9443 | off] [--ssh-config PATH] [--bin-dir DIR]
+  remote-dev device add --host NAME (--ssh ALIAS | --ip IP --user USER [--port N] (--identity FILE | --password)) [--root api=/srv/api]
+  remote-dev device invite --host NAME [--to HOST:PORT] [--ttl 24h] [--out FILE] [--require-approval] [--root api=/srv/api]
+  remote-dev device list | pending
+  remote-dev device show|remove|revoke|approve|reject|rotate NAME
+  remote-dev device update NAME [--root api=/srv/api]
+  remote-dev device upgrade NAME [--bin-dir DIR]
+  remote-dev enroll --dir DIR --invite FILE
+  remote-dev reverse --dir DIR
+  remote-dev session open --host NAME [--root api=/srv/api]
+  remote-dev session roots NAME [--root api=/srv/api]
   remote-dev session list [--all]
-  remote-dev session show ID
+  remote-dev session show|close ID
   remote-dev session wait ID [--timeout 15s]
-  remote-dev session close ID
   remote-dev list    -dir ./keys/hub
   remote-dev probe   -dir ./keys/hub -host edge-a
   remote-dev roots   --host NAME
@@ -41,10 +49,32 @@ const usage = `remote-dev ` + version + `   Linux SSH and reverse mTLS sessions
 All MCP tools are read-only. Repeat --root to authorize multiple directories.`
 
 func main() {
+	if socket := os.Getenv(askEnv); socket != "" {
+		if askpass(socket) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	log.SetFlags(log.Ltime)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:]); err != nil && ctx.Err() == nil && !errors.Is(err, flag.ErrHelp) {
+	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+		if ctx.Err() != nil {
+			if len(os.Args) > 1 {
+				switch os.Args[1] {
+				case "hub", "worker", "reverse", "serve", "mcp":
+					return
+				}
+			}
+			os.Exit(1)
+		}
+		if errors.Is(err, errUntrusted) && len(os.Args) > 1 && os.Args[1] == "serve" {
+			log.Print(err)
+			os.Exit(43)
+		}
+		if errors.Is(err, errUpgrade) {
+			os.Exit(42)
+		}
 		log.Print(err)
 		os.Exit(1)
 	}
@@ -77,8 +107,8 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println(version)
 		return nil
 	}
-	if op == "session" {
-		return sessionCLI(ctx, args[1:])
+	if op == "session" || op == "device" {
+		return adminCLI(ctx, op, args[1:])
 	}
 	if op == "demo" && len(args) == 1 {
 		return demo(ctx)
@@ -86,66 +116,54 @@ func run(ctx context.Context, args []string) error {
 	if op == "roots" || op == "ls" || op == "read" || op == "search" {
 		return workspaceCLI(ctx, op, args[1:])
 	}
-	var roots rootFlags
-	if op == "worker" {
-		fs := flag.NewFlagSet(op, flag.ContinueOnError)
-		roots.register(fs)
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if roots.err != nil {
-			return roots.err
-		}
-		if fs.NArg() != 0 {
-			return errors.New(usage)
-		}
-		return worker(ctx, &mcp.StdioTransport{MaxLineLength: maxFrame}, roots.specs)
+	if op == "worker" && len(args) == 1 {
+		return worker(ctx, &mcp.StdioTransport{MaxLineLength: maxFrame}, nil)
 	}
-	var dir, hosts, host, listen, to, config string
-	ss := forwards{}
+	var dir, host, listen, config, invite, binDir string
+	var life time.Duration
 	fs := flag.NewFlagSet(op, flag.ContinueOnError)
-	defaultDir := os.Getenv("REMOTE_DEV_DIR")
-	if op == "init" || op == "reverse" {
-		defaultDir = ""
+	def := os.Getenv("REMOTE_DEV_DIR")
+	if op == "reverse" || op == "init" || op == "enroll" || op == "serve" {
+		def = ""
 	}
-	fs.StringVar(&dir, "dir", defaultDir, "private identity directory")
+	fs.StringVar(&dir, "dir", def, "private identity directory")
 	switch op {
 	case "hub":
-		fs.StringVar(&listen, "listen", "127.0.0.1:9443", "bind address for reverse mTLS or off")
-		fs.Var(ss, "ssh", "host=ssh-alias, repeatable")
-		fs.StringVar(&config, "ssh-config", "", "OpenSSH client configuration")
+		fs.StringVar(&listen, "listen", "127.0.0.1:9443", "reverse listener address or off")
+		fs.StringVar(&config, "ssh-config", "", "OpenSSH configuration")
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		fs.StringVar(&binDir, "bin-dir", filepath.Dir(filepath.Dir(exe)), "release directory")
 	case "init":
-		fs.StringVar(&hosts, "hosts", "edge", "comma-separated reverse host names")
-	case "reverse":
-		roots.register(fs)
-		fs.StringVar(&to, "to", "", "hub host:port")
+		fs.DurationVar(&life, "cert-ttl", defaultLife, "device certificate validity")
+	case "enroll":
+		fs.StringVar(&invite, "invite", "", "invitation file")
 	case "probe":
 		fs.StringVar(&host, "host", "", "online target")
-	case "list", "mcp":
+	case "reverse", "serve", "list", "mcp":
 	default:
 		return errors.New(usage)
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if roots.err != nil {
-		return roots.err
-	}
 	if dir == "" || fs.NArg() != 0 {
 		return errors.New(usage)
 	}
+	dir, err := privateDirPath(dir, op == "init")
+	if err != nil {
+		return err
+	}
 	switch op {
 	case "init":
-		if err := initKeys(dir, strings.Split(hosts, ",")); err != nil {
-			return err
-		}
-		fmt.Println("Test credentials created. Valid for 7 days. Only distribute each node's own directory.")
-		return nil
+		return initHub(dir, life)
 	case "hub":
 		if listen == "" {
-			return errors.New("need a listen address or off")
+			return errors.New("need listener or off")
 		}
-		h, err := startHub(ctx, dir, listen, config, ss)
+		h, err := startHub(ctx, dir, listen, config, binDir)
 		if err != nil {
 			return err
 		}
@@ -156,11 +174,21 @@ func run(ctx context.Context, args []string) error {
 		}
 		<-ctx.Done()
 		return nil
-	case "reverse":
-		if to == "" {
-			return errors.New("missing -to")
+	case "enroll":
+		var inv invitation
+		if invite == "-" {
+			err = json.NewDecoder(io.LimitReader(os.Stdin, 16384)).Decode(&inv)
+		} else {
+			err = loadJSON(invite, &inv)
 		}
-		return reverse(ctx, dir, to, roots.specs)
+		if err != nil {
+			return err
+		}
+		return installWorker(ctx, dir, inv)
+	case "reverse":
+		return supervise(ctx, dir)
+	case "serve":
+		return serveReverse(ctx, dir)
 	case "mcp":
 		return stdio(ctx, dir)
 	}
@@ -177,7 +205,7 @@ func run(ctx context.Context, args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	if op == "list" {
-		inv, err := invoke[inventory](ctx, session, "list_hosts", empty{})
+		inv, err := allHosts(ctx, session)
 		if err != nil {
 			return err
 		}

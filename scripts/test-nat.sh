@@ -8,7 +8,7 @@ exec timeout -k 5s 90s unshare --user --map-root-user --mount --propagation priv
 cd -- "$(dirname -- "$1")"
 binary="./$(basename -- "$1")"
 mount -t tmpfs -o mode=0700 tmpfs /run
-export REMOTE_DEV_DIR=/run/keys/hub
+export REMOTE_DEV_DIR=/run/keys
 trap 'echo "NAT test failed at line $LINENO" >&2; [[ ! -f /run/hub.log ]] || cat /run/hub.log >&2' ERR
 
 # Only the gateway has two interfaces. The Hub has no route to the LAN.
@@ -44,7 +44,7 @@ table ip gateway {
 RULES
 
 # The second Worker connects locally in the Hub namespace, outside the outage.
-"$binary" init --dir /run/keys --hosts edge,other
+"$binary" init --dir /run/keys
 ip netns exec hub "$binary" hub --listen 192.0.2.2:9443 2>/run/hub.log &
 for attempt in {1..100}; do
     [[ -S $REMOTE_DEV_DIR/admin.sock ]] && break
@@ -58,7 +58,7 @@ result() {
         else error("expected exactly one JSON object") end'
 }
 open_session() {
-    result session open --host "$1" --reverse | jq -er '.id | strings | select(length > 0)'
+    result session open --host "$1" | jq -er '.id | strings | select(length > 0)'
 }
 wait_online() {
     result session wait "$1" --timeout 5s | jq -e --arg id "$1" '.id == $id and .state == "online"' >/dev/null
@@ -76,13 +76,20 @@ check_remaining() {
     [[ $current == "$other" ]]
 }
 
+for name in other edge; do
+    mkdir -m700 "/run/$name"
+    "$binary" device invite "$name" --out "/run/$name.invite"
+    ns=hub
+    if [[ $name == edge ]]; then ns=edge; fi
+    ip netns exec "$ns" "$binary" enroll --dir "/run/$name" --invite "/run/$name.invite"
+done
 other_id=$(open_session other)
-ip netns exec hub "$binary" reverse --dir /run/keys/other --to 192.0.2.2:9443 &
+ip netns exec hub "$binary" reverse --dir /run/other &
 wait_online "$other_id"
 other=$(probe other)
 
 sid=$(open_session edge)
-dial=(ip netns exec edge "$binary" reverse --dir /run/keys/edge --to 192.0.2.2:9443)
+dial=(ip netns exec edge "$binary" reverse --dir /run/edge)
 "${dial[@]}" &
 first=$!
 wait_online "$sid"
@@ -107,27 +114,17 @@ done
 kill -0 "$first"
 check_remaining
 echo "PASS silent outage detected after ${elapsed}s, other route intact"
-kill "$first"
-wait "$first"
 nft delete chain ip gateway outage
 
-"${dial[@]}" &
-second=$!
-wait_online "$sid"
+kill -0 "$first"
+result session wait "$sid" --timeout 25s | jq -e '.state == "online"' >/dev/null
 probe edge | jq -e --argjson old "$before" \
     '.generation > $old.generation and .instance != $old.instance' >/dev/null
 echo 'PASS re-dial on the same session with a new generation'
 
 result session close "$sid" | jq -e --arg id "$sid" '.id == $id and .state == "closed"' >/dev/null
-wait "$second"
-if timeout 5s "${dial[@]}" 2>/run/retry.log; then
-    echo 'Closed session accepted a Worker' >&2
-    exit 1
-else
-    [[ $? == 1 ]]
-fi
-grep -q 'no active authorization for this route' /run/hub.log
-grep -q 'connection ended before the initial probe' /run/retry.log
+kill -0 "$first"
+result device show edge | jq -e '.online and (.authorized|not)' >/dev/null
 check_remaining
-echo 'PASS closed session rejected the next connection, other route intact'
+echo 'PASS close left standby peer and removed gateway access'
 LAB

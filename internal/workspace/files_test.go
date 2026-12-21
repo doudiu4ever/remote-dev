@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -52,8 +51,7 @@ func TestAuthorization(t *testing.T) {
 	}
 	dir := t.TempDir()
 	r := Specs{}
-	// Exercise the actual quoting boundary, including a shell substitution that
-	// must remain literal. The shell is local and only prints the arguments.
+	// The path travels as data over the authenticated Worker channel.
 	for _, v := range []string{"api=" + dir + "/it's a $(echo data)", "web=" + dir} {
 		if err := r.Add(v); err != nil {
 			t.Fatal(err)
@@ -61,10 +59,6 @@ func TestAuthorization(t *testing.T) {
 	}
 	if r.Add("api=/srv") == nil {
 		t.Fatal("duplicate accepted")
-	}
-	out, err := exec.Command("sh", "-c", "printf '%s\\n'"+r.SSHArgs()).Output()
-	if err != nil || string(out) != "--root\napi="+r["api"]+"\n--root\nweb="+dir+"\n" {
-		t.Fatalf("bad SSH argument quoting: %q %v", out, err)
 	}
 	pipe := filepath.Join(dir, "fifo")
 	if err := syscall.Mkfifo(pipe, 0600); err != nil {

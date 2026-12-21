@@ -14,7 +14,7 @@ import (
 func newSessionTest(t *testing.T) (context.Context, string, *hub) {
 	t.Helper()
 	ctx, root := testLab(t)
-	h, err := startHub(ctx, filepath.Join(root, "hub"), "127.0.0.1:0", "", nil)
+	h, err := startHub(ctx, filepath.Join(root, "hub"), "127.0.0.1:0", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,19 +39,7 @@ func TestAdminLifecycle(t *testing.T) {
 		}
 		return res
 	}
-	attempt := func() error {
-		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		err := reverse(probe, filepath.Join(root, "one"), h.ingress.Addr().String(), nil)
-		if probe.Err() != nil {
-			t.Fatalf("reverse connection not refused in time: %v", probe.Err())
-		}
-		return err
-	}
-	if attempt() == nil {
-		t.Fatal("device enrolled without open session")
-	}
-	request := adminRequest{Operation: "open", Open: openOptions{Host: "one", Reverse: true}}
+	request := adminRequest{Operation: "open", Open: openOptions{Host: "one"}}
 	first := action(request).Session
 	if first.State != "waiting" || first.ID == "" {
 		t.Fatal("expected a waiting session with an ID")
@@ -60,7 +48,7 @@ func TestAdminLifecycle(t *testing.T) {
 		t.Fatal("duplicate session accepted")
 	}
 	done := make(chan error, 1)
-	go func() { done <- reverse(ctx, filepath.Join(root, "one"), h.ingress.Addr().String(), nil) }()
+	go func() { done <- reverseOnce(ctx, filepath.Join(root, "one"), h.ingress.Addr().String()) }()
 	until(t, ctx, h, "one", true)
 	online := action(adminRequest{Operation: "show", ID: first.ID}).Session
 	if online.State != "online" || online.Generation == 0 {
@@ -70,13 +58,14 @@ func TestAdminLifecycle(t *testing.T) {
 	if closed.State != "closed" || closed.Ended == nil || h.r.get("one") != nil {
 		t.Fatal("close did not revoke route")
 	}
+	standby := h.r.peer("one")
+	if standby == nil || h.r.get("one") != nil {
+		t.Fatal("expected standby without access")
+	}
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("worker remained connected")
-	}
-	if attempt() == nil {
-		t.Fatal("closed route was automatically recreated")
+		t.Fatal("worker disconnected after close")
+	default:
 	}
 	second := action(request).Session
 	if first.ID == second.ID {
@@ -96,14 +85,14 @@ func TestCloseOnlySelectedSession(t *testing.T) {
 	ctx, root, h := newSessionTest(t)
 	var selected string
 	for _, host := range []string{"one", "two"} {
-		info, err := h.open(openOptions{Host: host, Reverse: true})
+		info, err := h.open(openOptions{Host: host})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if host == "one" {
 			selected = info.ID
 		}
-		go reverse(ctx, filepath.Join(root, host), h.ingress.Addr().String(), nil)
+		go reverseOnce(ctx, filepath.Join(root, host), h.ingress.Addr().String())
 		until(t, ctx, h, host, true)
 	}
 	stable := h.r.get("two")
@@ -125,7 +114,7 @@ func TestConcurrentOpenAndHistory(t *testing.T) {
 	_, _, h := newSessionTest(t)
 	var wins atomic.Int32
 	var wg sync.WaitGroup
-	opts := openOptions{Host: "one", Reverse: true}
+	opts := openOptions{Host: "one"}
 	for range 24 {
 		wg.Go(func() {
 			if _, err := h.open(opts); err == nil {
@@ -155,27 +144,40 @@ func TestConcurrentOpenAndHistory(t *testing.T) {
 
 func TestSessionInput(t *testing.T) {
 	_, _, h := newSessionTest(t)
-	for _, o := range []openOptions{
-		{Host: "one"}, {Host: "one", SSH: "build"},
-		{Host: "one", SSH: "alias", Reverse: true}, {Host: "missing", Reverse: true},
-		{Host: "build", SSH: "alias", Worker: "/tmp/../remote-dev"},
-		{Host: "build", SSH: "-v"}, {Host: "build", SSH: "alias", Worker: "/tmp/foo; ls/remote-dev"},
-	} {
-		if _, err := h.open(o); err == nil {
-			t.Errorf("accepted %+v", o)
+	for _, host := range []string{"missing", "-v", "hub", ""} {
+		if _, err := h.open(openOptions{Host: host}); err == nil {
+			t.Fatal(host)
+		}
+	}
+	for _, ssh := range []sshSettings{{Alias: "build", IP: "127.0.0.1"}, {Alias: "-o"}, {IP: "127.0.0.1", Port: 22, User: "name", Password: true, Identity: "key"}} {
+		if ssh.validate() == nil {
+			t.Fatalf("accepted %+v", ssh)
+		}
+	}
+}
+
+func TestSSHIdentityPath(t *testing.T) {
+	s := sshSettings{IP: "127.0.0.1", Port: 22, User: "name", Identity: "/keys/dev key $local"}
+	if err := s.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/keys/%h", "/keys/%a", "/keys/%%", "/${HOME}/key"} {
+		s.Identity = path
+		if err := s.validate(); err == nil {
+			t.Errorf("accepted expandable SSH identity path %q", path)
 		}
 	}
 }
 
 func TestCloseWhileWaitingForReconnect(t *testing.T) {
 	ctx, root, h := newSessionTest(t)
-	info, err := h.open(openOptions{Host: "one", Reverse: true})
+	info, err := h.open(openOptions{Host: "one"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	workerCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	go reverse(workerCtx, filepath.Join(root, "one"), h.ingress.Addr().String(), nil)
+	go reverseOnce(workerCtx, filepath.Join(root, "one"), h.ingress.Addr().String())
 	until(t, ctx, h, "one", true)
 	stop()
 	until(t, ctx, h, "one", false)
@@ -186,9 +188,26 @@ func TestCloseWhileWaitingForReconnect(t *testing.T) {
 	if _, err := h.r.closeSession(info.ID); err != nil {
 		t.Fatal(err)
 	}
-	attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	if err := reverse(attempt, filepath.Join(root, "one"), h.ingress.Addr().String(), nil); err == nil || attempt.Err() != nil {
-		t.Fatal("closed session must reject reconnect")
+	go reverseOnce(ctx, filepath.Join(root, "one"), h.ingress.Addr().String())
+	waitPeer(t, h, "one")
+	if h.r.get("one") != nil {
+		t.Fatal("unauthorized session restored")
 	}
+}
+
+func waitPeer(t *testing.T, h *hub, host string) *peer {
+	t.Helper()
+	end := time.Now().Add(5 * time.Second)
+	for time.Now().Before(end) {
+		h.r.mu.RLock()
+		p := h.r.peers[host]
+		ready := p != nil && p.ready
+		h.r.mu.RUnlock()
+		if ready {
+			return p
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("device not ready: " + host)
+	return nil
 }

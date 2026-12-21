@@ -1,156 +1,133 @@
 # remote-dev
 
-Linux 下的远程开发连接工具。开发机运行一个 Hub，通过 SSH 连接可达目标，也能接收内网 Worker 主动建立的 mTLS 连接。Agent 只配置一次本地 stdio MCP 服务。
+在开发机上运行一个 Hub，让本地 Agent 通过同一个 stdio MCP 服务访问多台 Linux 机器的只读项目。开发机能登录目标机时用 SSH 自动部署。只能出网的目标机用离线包安装，Worker 主动连接 Hub。
 
-**0.4.0 只读工作区**　用 CLI 或 MCP 浏览目录、分段读取文件、搜索代码。每台主机可以授权多个项目。已在两台 Linux 实机上交换 SSH 与反向 mTLS 接入方式验证，真实公网 NAT 仍待验证。远程编辑、命令执行、交互式调试、自动安装和生产级证书轮换仍在设计中。
+**0.5.0** 新增设备登记、证书管理、双向部署及升级、反向待命和在线目录切换。请使用新的私有目录初始化，旧实验凭据和协议不再使用。远程编辑、命令执行和调试暂未提供。
 
-[只读工作区用法](#7-只读工作区) · [架构与后续规划](docs/architecture.md) · [验证记录](docs/validation.md)
+[设备管理任务](docs/device-management.md) · [架构](docs/architecture.md) · [验证记录](docs/validation.md)
 
-**断开指定会话**　开发机上执行 `remote-dev session list`，找到目标主机的 `id`，然后执行 `remote-dev session close <ID>`。将 `<ID>` 换成实际值。排障和日常开发使用同一种会话，没有自动到期时间。手动关闭只影响选中的会话，Hub 不会重连它。
+## 1. 准备程序
 
-## 1. 运行
-
-发布包里 `bin/amd64/remote-dev` 和 `bin/arm64/remote-dev` 均为独立静态程序。在发布包或已构建的项目根目录执行以下命令。ARM64 开发机将 `amd64` 换为 `arm64`。后续终端也要设置 PATH 和 REMOTE_DEV_DIR。
+开发机与目标机支持 Linux amd64、arm64，远端无需 Go 或 Python。构建需要 Go 1.26、Make，打包另需 Bash、tar、gzip、grep、sha256sum 等常用 Linux 工具。首次构建需模块缓存或下载权限。
 
 ```bash
+make package
 export PATH="$PWD/bin/amd64:$PATH"
-export REMOTE_DEV_DIR="$PWD/keys/hub"
 remote-dev demo
 ```
 
-`demo` 使用本机回环网络、临时证书和一次性 SSH 测试服务，要求开发机已安装 OpenSSH 客户端。演示从同一个 MCP 会话读取两个临时项目，验证断线重接、旧工作区失效、主动关闭和旧 ID 隔离。无需模型账号，不修改现有 SSH 配置。远端直接使用其架构的单个二进制，不需要 Go、Python 或 Node.js。
+版本号须为 1 至 64 字节的单行 UTF-8 文本，不能包含首尾空白。`VERSION` 文件末尾的换行不计入长度。构建、打包、加载发布目录和配对都会检查版本号。交叉编译时校验程序在开发机上运行。
 
-从源码构建需要 Go 1.26、Make 和首次下载依赖的网络或模块缓存。竞态检查还需本机支持 cgo。
+- 手动指定版本可用 `make package VERSION=0.5.0-test`。命令行 `VERSION=` 优先，GNU Make 会在校验前去掉等号后的前导空格和制表符，例如 `'VERSION= alpha'` 等同于 `VERSION=alpha`。美元符号用 shell 单引号保留，例如 `make package 'VERSION=a$b'`。
+- 脚本从外部读取版本时，请用 `REMOTE_DEV_VERSION="$label" make package` 原样传入，避免误覆盖同名包。可先用 `REMOTE_DEV_VERSION="$label" make check-version` 校验。空值或带首尾空白的值会被拒绝。
 
-```bash
-make build
-make test
-```
+版本号含空格或制表符时，Go 链接参数不能同时容纳单、双引号，这种组合会在编译前被拒绝。制作安装包时，仅在输出文件名中将 `%` 和 `/` 分别编码为 `%25` 和 `%2F`，程序与清单保留原版本。
 
-在支持用户和网络命名空间、veth 和 nftables 的 Linux 上，可另运行 `make test-nat`。它从当前源码临时构建本机程序，在隔离网络中验证反向连接、静默断网和重拨。依赖与实测范围见[验证记录](docs/validation.md#本机隔离-nat-回归)。
+ARM64 开发机改用 `bin/arm64`。构建输出目录 `OUT` 默认为 `bin`，显式空值会被拒绝。保留整个输出目录，其中包含两个架构的程序、`checksums.sha256` 和 `VERSION`。`make package` 在编译前检查这四个输出，已有的文件必须是普通文件。构建和离线打包都会拒绝这些文件本身是符号链接的情况。打包前会核对两个架构的校验清单和程序内容。`dist/remote-dev-v0.5.0-linux.bin` 是两种架构通用的自解压安装包，可复用，内不含设备邀请。演示使用本机临时 SSH 服务及反向设备，需要 OpenSSH 客户端。
+
+`make test` 执行模块验证、vet 和竞态测试。`make test-nat` 在独立命名空间模拟静默断网和自动恢复，需要权限及依赖，见[验证记录](docs/validation.md)。
 
 ## 2. 创建 Hub
 
-开发机首次运行 `init`，一次性登记允许反向连接的设备名。使用新的私有目录，不要把证书加入 Git。命令不会覆盖已有目录。
-
 ```bash
-remote-dev init --dir ./keys --hosts edge-a,edge-b
+export REMOTE_DEV_DIR="$HOME/.remote-dev-hub"
+remote-dev init --dir "$REMOTE_DEV_DIR" --cert-ttl 720h
 remote-dev hub --listen 127.0.0.1:9443
 ```
 
-Hub 在前台运行。这个地址用于本机验证。实际跨机时，显式指定目标机能访问的本机网卡地址和端口，只允许获授权的来源接入。若公网地址由云平台映射，应监听对应的本地地址。仅开放 HTTP 代理的网络需要额外适配。所有开发机子命令都可用 `--dir` 替代 `REMOTE_DEV_DIR`，`init` 和 `reverse` 必须显式提供自己的目录。
+`init` 只运行一次，创建新的私有目录并保存 CA。请使用实际的私有目录路径。若化简 `..` 会指向不同位置，命令会在访问前拒绝。设备证书默认有效 30 天，`--cert-ttl` 支持 30s 至 8760h。后续终端也要设置 PATH 和 REMOTE_DEV_DIR。Hub 前台运行，使用 `--listen off` 可关闭反向入口。跨机时换成可达的网卡地址，按需限制来源。若监听通配地址或通过地址映射对外提供服务，创建邀请时显式传 `--to`。
 
-**只用 SSH** 时，可跳过证书初始化，使用空的私有目录启动 Hub，无需监听 TCP。在新的空目录环境中执行以下替代步骤。
+默认从程序所在架构目录的上一级寻找发布文件。也可用 `hub --bin-dir /opt/remote-dev/bin --ssh-config /path/to/config` 指定发布目录和 OpenSSH 配置。发布目录中的 `VERSION`、`checksums.sha256` 和各架构的 `remote-dev` 都须为非空普通文件。版本文件和校验清单各不超过 64 KiB，每个架构的程序不超过 128 MiB。管理 CLI 传给 Hub 的 `--bin-dir` 和 `--identity` 完整路径必须能用 UTF-8 表示。相对路径以执行该命令的目录为准，符号链接和 `..` 按文件系统顺序解析。
 
-```bash
-mkdir -p -m 700 "$REMOTE_DEV_DIR"
-remote-dev hub --listen off
-```
+## 3. SSH 自动部署
 
-## 3. SSH 正向接入
-
-示例使用本地 OpenSSH 配置中已核验的 `build-box` 别名，要求支持非交互登录。先通过可信渠道将符合目标架构的程序放到目标用户目录下。以下示例假设目标为 amd64，主目录未占用同名路径。
+选用下面一种登录方式。先核对 SSH 主机指纹，再确认信任。SSH 别名使用预设的非交互登录方式，可复用私钥、代理和跳板机配置。显式 IP 登录独立于别名配置，私钥模式只用指定文件。为避免 OpenSSH 展开路径，`--identity` 的绝对路径（含上级目录）不能包含 `%` 或 `${`，可使用带空格的文件名。密码在管理 CLI 的交互终端输入，仅保留在本次会话内存。Hub 无需图形环境或交互终端。请避免登录脚本向非交互 SSH 命令输出额外内容，平台和摘要探测的标准输出超过 4 KiB 会被拒绝。
 
 ```bash
-scp ./bin/amd64/remote-dev build-box:remote-dev
-ssh -T build-box 'chmod 700 "$HOME/remote-dev"'
+remote-dev device add --host build --ssh build-box --root api=/srv/api
+remote-dev device add --host test --ip 192.0.2.10 --user dev --port 22 --identity "$HOME/.ssh/id_ed25519"
+remote-dev device add --host lab --ip 192.0.2.11 --user dev --password
 ```
 
-Hub 已运行后，在另一个开发机终端执行。`open` 立即返回一条 JSON 会话记录，`wait` 等待握手和 MCP 探测成功。示例用 jq 获取 ID，也可以直接从输出复制。
+管理 CLI 检查架构，向远端登录账号的 `$HOME/.remote-dev/<设备 ID>` 部署静态程序，校验 SHA-256，启动 Worker 并打开首个会话。需有可写主目录、`/bin/sh`、常用命令及 sha256sum。部署脚本由 `/bin/sh` 解释，无需更改账号的登录 Shell。安装目录所在的挂载点必须允许执行。首次上传的最终执行检查失败时，远端会清理本次创建的文件和设备目录。SSH 服务要允许非交互命令，登录脚本请把日志写到 stderr。不会自动追加 SSH 公钥。
 
-```bash
-sid=$(remote-dev session open --host incident --ssh build-box | jq -er .id)
-remote-dev session wait "$sid" --timeout 15s
-remote-dev probe --host incident
-remote-dev session close "$sid"
-remote-dev session show "$sid"
-```
-
-默认通过 SSH 执行 `./remote-dev worker`，适用于登录后位于用户主目录的机器。若二进制安装在其他位置，可在 `session open` 增加 `--worker /opt/remote-dev`。只接受以 `/remote-dev` 结尾的绝对路径和简单路径字符。登录脚本请把非协议日志输出至 stderr。需要独立 SSH 配置时，为 `hub` 指定 `--ssh-config /path/to/config`。
+每台设备的主机公钥单独保存在 Hub 的 `known_hosts/`。手动连接发现变化时会列出新旧指纹。请通过目标机控制台或其他可信渠道核对后再接受，拒绝会保留旧记录。后台遇到主机密钥变更或 SSH 明确拒绝认证（含认证次数过多）时会结束会话。若程序已上传但启动时登录被拒绝，Hub 不再登录清理，目标机可能留有上传的文件。如果断网重连时原项目目录已不可用，会话也会结束。可用 `session open NAME --root api=/new/path` 重新授权。密码认证每次新开会话需再输入。更新同一台已部署主机的 SSH 连接信息时，先关闭会话，再使用 `device update build --ssh new-alias` 或完整的 IP 登录参数，探测成功后保存。显式传入空别名、空地址、空用户名或空私钥路径会报错。只更新连接时保留原默认目录。
 
 ## 4. 内网反向接入
 
-在开发机上为已登记的反向设备开启会话。
+在开发机生成一次性邀请。将示例地址换成目标机可访问的 Hub 地址。
 
 ```bash
-remote-dev session open --host edge-a --reverse
+remote-dev device invite edge-a --to 192.0.2.30:9443 --ttl 24h --root api=/srv/api
+```
+
+默认保存为 `edge-a.invite`，不覆盖旧文件。可用 `--out FILE` 指定路径。默认自动审批，请通过可信渠道分别将邀请和已核实来源的安装包送到目标机。邀请等同配对权限，切勿提交到 Git。目标机本地生成私钥。
+
+```bash
+bash remote-dev-v0.5.0-linux.bin --invite edge-a.invite --mode systemd --user developer
+```
+
+| 模式 | 使用方法 |
+|---|---|
+| `foreground` | 默认前台运行，Ctrl+C 停止 |
+| `background` | 需要 nohup 和 sleep。确认监护进程启动后写入 worker.pid，运行日志见 worker.log。用 device show 检查是否已连接 Hub |
+| `systemd` | 以 root 安装并启用开机自启，默认服务 remote-dev.service。配对前用 systemctl 确认服务不存在，查询失败会中止安装 |
+
+默认以执行安装命令的账号运行。root 可以用 `--user` 选择已存在的低权限用户，切换账号需要 runuser。安装目录必须尚不存在，父目录要存在且运行账号可访问。以 root 运行时请使用 root 控制的真实上级目录，安装器拒绝符号链接及其他用户能替换的路径。默认前台和后台安装到目标用户主目录的 `.remote-dev-worker`，系统服务使用 `/opt/remote-dev`。省略 `--dir` 时使用默认位置。指定 `--dir` 时须传入非空且不含 `..` 路径段的绝对路径，用 `--service remote-dev-test` 区分安装实例。安装时需要 grep 和 sha256sum，先核对载荷，再检查清单包含两个架构并校验各自的程序。SHA-256 不提供发布者身份认证，执行安装包前请单独核实来源。
+
+已有同架构程序时也能手动安装。准备专用的 0700 目录，运行 `remote-dev enroll --dir DIR --invite FILE`，再用 `remote-dev reverse --dir DIR` 启动。登记会将当前程序放入安装目录。请保留 `device.json`、`remote-dev` 和私有更新目录 `.remote-dev-updates`。首次安装时若无法连接 Hub，恢复网络后可用仍然有效的邀请重试。
+
+创建邀请时加 `--require-approval` 可要求人工审批。安装端会打印设备公钥指纹并等待。审批轮询期间短暂断网会保留原密钥并重试到邀请过期。在开发机执行 `remote-dev device pending`，核对指纹后用 `remote-dev device approve edge-a` 批准，或用 `device reject edge-a` 拒绝。邀请默认 24 小时有效，可用 `device revoke edge-a` 提前撤销。
+
+首次配对时，若已收到的设备证书尚未生效，安装进程会保留本次密钥，在邀请期限内等待并重新校验。请保持进程运行并检查两端时钟。签发时邀请已消耗，中途退出或超时后需要清除旧登记并重新邀请。
+
+配对成功后，反向设备自动连接并待命。设备证书默认在剩余约四分之一有效期时自动续签，短证书会更早续签并缩短断网检测时间。`device rotate edge-a` 可主动换证。若 Worker 检查到新证书尚未生效，或写入失败且确认旧证书未被替换，手动换证会报错，现有连接保持可用，自动续签在旧证书有效期内退避重试。请在旧证书到期前核对两端时钟或恢复安装目录的写权限。过期、吊销或丢失凭据后需重新配对，先清除旧登记并停用旧实例，使用新的私有安装目录。设备私钥、Hub 的 CA 私钥和邀请文件均须妥善保护。
+
+## 5. 设备、会话及升级
+
+```bash
+remote-dev device list
+remote-dev device show edge-a
+remote-dev session open --host edge-a
 remote-dev session list
+remote-dev list
+remote-dev probe --host edge-a
 ```
 
-将目标架构二进制和 **仅该设备自己的** `keys/edge-a/` 通过可信方式送到目标机。不要发送 `keys/hub/`、其他设备密钥或整个 keys 目录。本机演示可以在另一个终端使用相同目录执行。
+`device list` 展示全部设备，`online` 表示已连接并完成就绪确认，`build_sha256` 为最近确认的程序摘要，`authorized` 表示存在会话。`list` 和 MCP 只列出当前可用且有授权的设备。每台设备只有一个活动会话。用 `session show ID` 查看详情，`session wait ID --timeout 15s` 等待上线。等待超时不会撤销会话。`session list --all` 同时列出本次运行中最近 64 条结束记录。
 
-```bash
-remote-dev reverse --dir ./keys/edge-a --to 127.0.0.1:9443
-```
-
-实际内网机器需将 `--to` 替换成开发机可达地址，`--dir` 指向该设备的私有目录。目录权限设为 0700，私钥设为 0600。连接使用实验 CA、独立设备证书和指纹清单。`--to` 是实际拨号地址，程序用固定的逻辑名称 `hub.remote-dev.invalid` 及实验 CA 验证 Hub。证书有效期为 7 天，服务启动时加载凭据。到期不自动切断存量连接。此版本换证需停止相关进程、用新目录初始化并重新分发。
-
-## 5. 会话管理命令
-
-两种接入方式都在开发机上用同一条命令断开。以下示例中的 `ID` 需替换为 `session list` 返回的会话 ID。
-
-```bash
-remote-dev session list
-remote-dev session close ID
-```
-
-关闭时，Hub 立即撤销该会话的授权，断开传输并停止重试或等待。再次使用该主机需重新 `session open`。关闭不会删除二进制、设备凭据或用户独立维护的 SSH 复用主连接。
-
-| 命令 | 含义 |
-| --- | --- |
-| `session open --host NAME --ssh ALIAS` | 创建正向会话，异步建立连接 |
-| `session open --host NAME --reverse` | 授权指定的已登记设备接入 |
-| `session list` | 列出活动授权，包括等待上线的会话 |
-| `session list --all` | 另含本次 Hub 运行中最近 64 条已结束记录 |
-| `session show ID` | 查看连接方式、状态与最后代次 |
-| `session wait ID --timeout 15s` | 等待在线，等待超时不会取消授权 |
-| `session close ID` | 按唯一 ID 关闭，重复关闭保留原结束状态 |
-| `list` 和 `probe --host NAME` | 通过 MCP 查看在线主机并执行新一轮探测 |
-
-活动状态包括 `waiting`、`connecting`、`online` 和 `retrying`。结束状态包括 `closed` 和 `failed`。同一主机只允许一个活动授权。结束后重开会产生不同 ID，旧 ID 不影响新会话。
-
-- SSH 首次接入失败时会话结束。成功上线后若网络中断，Hub 会在 1、2、4 秒后逐步退避重试，最长间隔 30 秒。
-- 从当前源码构建的 Hub 每 15 秒探测一次在线 Worker，单次超时 8 秒。一次成功会清零连续失败次数。连续两次失败后，Hub 断开这条连接，按对应的连接方式处理。网络持续缓慢也可能触发断开。
-- 反向连接意外中断后会话回到 `waiting`。目标机重新运行 `reverse` 可复用原会话，新连接的代次递增。
-- Hub 重启清空动态会话及历史。启动参数 `hub --ssh build=build-box` 会在每次启动时新建指定的 SSH 会话。升级时需使用新版程序重启 Hub。
-
-管理 CLI 通过本机 `admin.sock` 访问 Hub，和 Agent 的 `agent.sock` 分离。两个 socket 都是 0600 权限。需在同一受信操作系统账号下运行。拥有该账号本地命令执行权限的程序也能调用管理 CLI，隔离不互信的用户需使用不同账号。Hub 异常退出后若 socket 文件残留，请先核对进程归属再处理。
+- `session close ID` 立即撤销授权。SSH 连接断开，反向设备保留待命连接。按旧 ID 关闭不影响新会话。再次执行 `session open --host NAME` 使用保存的设备配置。
+- 临时断网后自动退避重连。开机时若本地时间早于证书生效时间，Worker 会等待并重试验证。同一 Hub 保留有效的会话授权，恢复连接会更换工作区句柄。反向设备离线且所有可重连证书都已过期时，会话转为 `expired`，需重新配对。同一私有目录一次只能运行一个 Hub，重启前等待旧进程退出。Hub 重启保留设备和默认目录，需重新开会话。反向 Worker 会自动回到待命状态。
+- `device upgrade NAME` 主动部署 Hub 发布目录的版本，或通过 `--bin-dir DIR` 指定另一套本地发布目录。显式传入空目录参数会在 CLI 连接 Hub 前被拒绝。SSH 需要可登录，反向设备需要在线。先核验包和目标架构。SSH 每个不同的构建保留一份 `remote-dev.<SHA-256>` 文件，新进程通过探测和目录校验后才接手。即使升级到当前运行的同一构建，也会检查磁盘程序的执行权限和摘要，必要时补传，保留原在线会话。可根据 `device show` 的 `build_sha256` 核对当前版本。反向 Worker 升级到同一构建时也会核对安装程序，必要时用经校验的当前程序恢复原入口。切换到其他构建时，在激活前先检查能否回滚到当前程序。激活后由 Hub 校验运行中的版本、摘要和授权目录，候选程序在替换前验证失败时自动回滚。程序已切换但目录同步失败时，命令会报告持久化错误。反向设备在下次重连时重试同步。升级会中断在途请求，不自动重放，成功后复用仍有效的会话授权。请核对设备版本和探测结果。
+- `device revoke NAME` 停用设备并撤销会话。`device remove NAME` 删除登记并释放名称。移除登记不卸载远端程序，也不会清理用户自己的 SSH 配置。重装服务前请在目标机停用并移除旧服务，确认安装目录归属后再处理。
 
 ## 6. 配置 Agent
 
-以下为 Codex 配置示例。请替换为开发机的绝对路径。Hub 先启动，Agent 仅需注册一次。
+管理 CLI 通过 `admin.sock` 操作 Hub，MCP 使用 `agent.sock`，两者权限均为 0600。仅适用于同一受信系统用户。具有该用户本地执行权限的程序也可以操作管理 CLI。以下 Codex 示例请换成实际绝对路径。
 
 ```toml
 [mcp_servers.remote_dev]
 command = "/opt/remote-dev/bin/amd64/remote-dev"
-args = ["mcp", "--dir", "/home/dev/remote-dev/keys/hub"]
+args = ["mcp", "--dir", "/home/dev/.remote-dev-hub"]
 ```
 
-让 Agent 调用 `list_hosts`，再分别对每个目标调用 `probe`。会话创建和关闭后重新查询即可，无需重启 Agent。MCP 接口不提供管理操作。未授权目录的主机可探测，项目列表为空。
+每个 Agent 只需注册一次，无需随设备增删重启。Hub 重启后重新连接本地适配器。
 
 ## 7. 只读工作区
 
-先在开发机和目标机使用 0.4.0 程序。按上文启动 Hub 和准备凭据。每个主机名只能开启一个活动会话，修改 SSH 授权前先按 ID 关闭旧会话。
-
-**选择授权范围。** 同一 Hub 下受信账号的所有 Agent 都能读取授权目录中的普通文件，包括隐藏文件、环境配置、Git 历史和私钥。请使用低权限账号，只授权需要的项目。项目内的挂载点和硬链接也属于可访问范围。避免授权系统目录、凭据目录或不可信挂载。远端内容只作数据处理。
-
-### 授权目录
-
-SSH 在开发机打开会话时传入目标机上的绝对路径。
+两种连接都由开发机管理员安排目录。以下示例先保存默认值，再开启临时授权，最后在线替换本次会话全部项目。
 
 ```bash
-remote-dev session open --host build --ssh build-box \
-  --root api=/srv/api --root web=/srv/web
+remote-dev device update build --root api=/srv/api --root web=/srv/web
+remote-dev session open --host build --root demo=/srv/demo
+remote-dev session roots build --root api=/srv/api
 ```
 
-反向连接先由开发机执行 `remote-dev session open --host edge-a --reverse`，再由目标机运行以下命令。将 `HUB_ADDRESS` 替换为开发机的可达地址。
+只更新默认目录时，`device update NAME` 不带任何连接或目录选项会清空保存的默认目录。更新默认目录不影响当前会话，`session open` 要求尚无活动会话。临时覆盖和 `session roots` 不修改默认值。省略 `session roots` 的所有 `--root` 会清空本次授权，仅保留主机探测。每次成功替换后重新打开工作区，旧句柄与游标失效。
 
-```bash
-remote-dev reverse --dir ./keys/edge-a --to HUB_ADDRESS:9443 \
-  --root api=/srv/api --root web=/srv/web
-```
+项目别名以小写字母开头，可包含小写字母、数字和连字符，最长 31 个字符，每台主机最多 32 个别名。使用规范绝对路径，各层都需为真实目录。Worker 通过 Linux 的 `/proc/self/fd` 打开已固定的目录。
 
-项目别名以小写字母开头，可包含小写字母、数字和连字符，最长 31 字符。每台主机最多 32 个别名。SSH 管理请求总大小上限为 8192 字节。请使用已存在的规范目录绝对路径，路径各层均需为真实目录。如果项目入口是软链接，请先核对其实际目录并直接授权。Worker 通过 Linux 的 `/proc/self/fd` 打开已固定的目录。别名重复或目录打不开时授权失败。SSH 启动采用支持单引号的 POSIX 风格登录 shell。授权项目时，Hub 不转发 SSH 子进程的标准错误，以免调试输出打印项目路径。排障时可先单独验证登录及目标目录权限。Hub 的 `--ssh` 启动预设仍只用于探测。反向授权随 Worker 启动参数生效，变更时重启 Worker。
+**选择授权范围**　开发机可指定运行账号能访问的任意目录。同一 Hub 下受信账号的所有 Agent 都能读取授权目录中的普通文件，包括隐藏文件、环境配置、Git 历史和私钥。请使用低权限账号，避免授权凭据、挂载点、含敏感硬链接的项目或 Worker 安装目录。远端内容只作数据处理。
 
 ### 命令行
 
@@ -166,7 +143,7 @@ remote-dev search --host build --root api --path src --query '^func ' \
 
 ### MCP
 
-1. 通过 `list_hosts` 确认目标，调用 `list_roots({"host":"build"})` 获取别名。
+1. 通过 `list_hosts` 确认目标。每页最多 64 台，若有 `next_cursor`，将它作为 `cursor` 继续查询。CLI 的 `list` 自动合并各页。调用 `list_roots({"host":"build"})` 获取别名。
 2. 调用 `open_workspace({"host":"build","root":"api"})`，保存响应中的 `workspace`。CLI 在每次操作时自动执行此步。
 3. 将下列示例中的 HANDLE 换成该值。可附加匹配的 host。工作区随连接失效，重连后重新列出项目并打开。不要继续使用旧游标和旧偏移量。
 

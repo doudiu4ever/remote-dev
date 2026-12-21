@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,40 +22,70 @@ func testLab(t *testing.T) (context.Context, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	t.Cleanup(cancel)
-	root := filepath.Join(t.TempDir(), "k")
-	if err := initKeys(root, []string{"one", "two"}); err != nil {
+	root := t.TempDir()
+	if err := initHub(filepath.Join(root, "hub"), defaultLife); err != nil {
 		t.Fatal(err)
+	}
+	h, err := startHub(ctx, filepath.Join(root, "hub"), "127.0.0.1:0", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	for _, name := range []string{"one", "two"} {
+		dir := filepath.Join(root, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		inv, err := h.invite(name, "", false, time.Minute, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enroll(ctx, dir, inv); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return ctx, root
 }
+
+func reverseOnce(ctx context.Context, dir, addr string) error {
+	w := &workerRuntime{dir: dir}
+	if err := loadJSON(filepath.Join(dir, "device.json"), &w.cred); err != nil {
+		return err
+	}
+	w.cred.Address = addr
+	return w.dial(ctx)
+}
+
 func serveTestHub(t *testing.T, ctx context.Context, root string) *hub {
 	t.Helper()
-	h, err := startHub(ctx, filepath.Join(root, "hub"), "127.0.0.1:0", "", nil)
+	h, err := startHub(ctx, filepath.Join(root, "hub"), "127.0.0.1:0", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(h.close)
-	for name := range h.r.enrolled {
-		if _, err := h.open(openOptions{Host: name, Reverse: true}); err != nil {
+	for name := range h.r.devices {
+		if _, err := h.open(openOptions{Host: name}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return h
 }
+
 func until(t *testing.T, ctx context.Context, h *hub, name string, up bool) {
 	t.Helper()
 	if err := waitFor(ctx, h.r, name, up); err != nil {
 		t.Fatal(err)
 	}
 }
+
 func TestRoutes(t *testing.T) {
 	ctx, dir := testLab(t)
 	h := serveTestHub(t, ctx, dir)
 	addr := h.ingress.Addr().String()
 	first, cut := context.WithCancel(ctx)
 	defer cut()
-	go reverse(first, filepath.Join(dir, "one"), addr, nil)
-	go reverse(ctx, filepath.Join(dir, "two"), addr, nil)
+	go reverseOnce(first, filepath.Join(dir, "one"), addr)
+	go reverseOnce(ctx, filepath.Join(dir, "two"), addr)
 	until(t, ctx, h, "one", true)
 	until(t, ctx, h, "two", true)
 	a, b := h.r.get("one"), h.r.get("two")
@@ -65,7 +94,7 @@ func TestRoutes(t *testing.T) {
 	}
 	dupCtx, done := context.WithTimeout(ctx, 2*time.Second)
 	defer done()
-	_ = reverse(dupCtx, filepath.Join(dir, "one"), addr, nil)
+	_ = reverseOnce(dupCtx, filepath.Join(dir, "one"), addr)
 	if dupCtx.Err() != nil || a != h.r.get("one") {
 		t.Fatal("duplicate did not get refused")
 	}
@@ -97,7 +126,7 @@ func TestRoutes(t *testing.T) {
 	if _, err := invoke[status](ctx, c, "probe", target{"missing"}); err == nil {
 		t.Fatal("unknown target accepted")
 	}
-	go reverse(ctx, filepath.Join(dir, "one"), addr, nil)
+	go reverseOnce(ctx, filepath.Join(dir, "one"), addr)
 	until(t, ctx, h, "one", true)
 	if h.r.get("one").Generation <= a.Generation || h.r.get("two") != b {
 		t.Fatal("invalid routing after reconnect")
@@ -107,25 +136,10 @@ func TestRoutes(t *testing.T) {
 func TestWrongCAUnpinnedAndMissingCert(t *testing.T) {
 	ctx, root := testLab(t)
 	_, other := testLab(t)
-	// Remove one pin without changing the trusted CA.
-	path := filepath.Join(root, "hub", "pins.json")
-	_, p, err := identity(filepath.Join(root, "hub"), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for f, n := range p {
-		if n == "one" {
-			delete(p, f)
-		}
-	}
-	data, err := json.Marshal(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
 	h := serveTestHub(t, ctx, root)
+	if err := h.modify("one", "revoke", nil); err != nil {
+		t.Fatal(err)
+	}
 	addr := h.ingress.Addr().String()
 	for _, tc := range []struct {
 		name, dir string
@@ -134,7 +148,11 @@ func TestWrongCAUnpinnedAndMissingCert(t *testing.T) {
 		{"unpinned", root, false}, {"wrong-ca", other, false}, {"no-client-certificate", root, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, _, err := identity(filepath.Join(tc.dir, "one"), false)
+			var cred credentials
+			if err := loadJSON(filepath.Join(tc.dir, "one", "device.json"), &cred); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := cred.config(false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,7 +170,7 @@ func TestWrongCAUnpinnedAndMissingCert(t *testing.T) {
 				}
 				var first [1]byte
 				n, err := c.Read(first[:])
-				if n > 0 || err == nil || os.IsTimeout(err) {
+				if n > 0 && first[0] != 0 || os.IsTimeout(err) {
 					t.Fatalf("expected rejection before MCP, n=%d err=%v", n, err)
 				}
 			} else if os.IsTimeout(err) {
@@ -163,27 +181,24 @@ func TestWrongCAUnpinnedAndMissingCert(t *testing.T) {
 			}
 		})
 	}
-	go reverse(ctx, filepath.Join(root, "two"), addr, nil)
+	go reverseOnce(ctx, filepath.Join(root, "two"), addr)
 	until(t, ctx, h, "two", true)
 }
+
 func TestSafety(t *testing.T) {
 	ctx, root := testLab(t)
-	if err := initKeys(root, []string{"one"}); err == nil {
+	if err := initHub(filepath.Join(root, "hub"), defaultLife); err == nil {
 		t.Fatal("overwrote credentials")
 	}
-	for _, input := range []string{"a=-oProxyCommand=foo", "../test=dev", "a=dev app", "hub=dev"} {
-		if err := (forwards{}).Set(input); err == nil {
+	for _, input := range []string{"-oProxyCommand=foo", "../test", "dev app", "--"} {
+		if _, err := newSSH("build", sshSettings{Alias: input}, nil); err == nil {
 			t.Errorf("accepted %q", input)
 		}
-	}
-	if h, err := startHub(ctx, filepath.Join(root, "hub"), "127.0.0.1:0", "", forwards{"one": "alias"}); err == nil {
-		h.close()
-		t.Fatal("two routes share a name")
 	}
 	if err := os.Chmod(filepath.Join(root, "hub"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := identity(filepath.Join(root, "hub"), true); err == nil {
+	if _, err := startHub(ctx, filepath.Join(root, "hub"), "off", "", ""); err == nil {
 		t.Fatal("accepted public directory")
 	}
 }
@@ -202,8 +217,13 @@ func TestWorkspacesAcrossReconnect(t *testing.T) {
 	start := func(name string, specs workspace.Specs) context.CancelFunc {
 		workerCtx, cancel := context.WithCancel(ctx)
 		t.Cleanup(cancel)
-		go reverse(workerCtx, filepath.Join(dir, name), addr, specs)
+		if h.r.peer(name) == nil {
+			go reverseOnce(workerCtx, filepath.Join(dir, name), addr)
+		}
 		until(t, ctx, h, name, true)
+		if _, err := h.r.change(name, specs); err != nil {
+			t.Fatal(err)
+		}
 		return cancel
 	}
 	cut := start("one", workspace.Specs{"api": mkProject("one"), "web": mkProject("web")})
@@ -332,7 +352,7 @@ func TestWorkspacesAcrossReconnect(t *testing.T) {
 		}
 	}
 	read(fresh, "")
-	if _, err := h.open(openOptions{Host: "one", Reverse: true}); err != nil {
+	if _, err := h.open(openOptions{Host: "one"}); err != nil {
 		t.Fatal(err)
 	}
 	start("one", nil)
@@ -344,26 +364,19 @@ func TestWorkspacesAcrossReconnect(t *testing.T) {
 	read(b, "two")
 }
 
-func TestDirectAliasAuthorization(t *testing.T) {
-	for _, allowed := range [][]string{nil, {"expected"}} {
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		r := newRegistry(nil)
-		s := &hubSession{info: sessionInfo{Host: "build", Route: directRoute}, stop: cancel, ctx: ctx, sshRoots: allowed}
-		r.byHost["build"] = s
-		a, b := net.Pipe()
-		go worker(ctx, stream(b), workspace.Specs{"unexpected": t.TempDir()})
-		err := r.attach("build", s, stream(a))
-		cancel()
-		a.Close()
-		b.Close()
-		if err == nil || !strings.Contains(err.Error(), "aliases differ") || r.get("build") != nil || s.info.State != "failed" {
-			t.Fatalf("mismatched worker: %+v %v", s.info, err)
-		}
+func TestRejectedSwitchPreservesGrant(t *testing.T) {
+	ctx, dir := testLab(t)
+	h := serveTestHub(t, ctx, dir)
+	go reverseOnce(ctx, filepath.Join(dir, "one"), h.ingress.Addr().String())
+	until(t, ctx, h, "one", true)
+	old := h.r.get("one")
+	if _, err := h.r.change("one", workspace.Specs{"a": filepath.Join(dir, "missing")}); err == nil || h.r.get("one") != old {
+		t.Fatal("bad switch")
 	}
 }
 
 func TestRootFlagErrors(t *testing.T) {
-	for _, cmd := range [][]string{{"worker"}, {"reverse"}, {"session", "open"}} {
+	for _, cmd := range [][]string{{"device", "add"}, {"session", "roots"}, {"session", "open"}} {
 		path := "/should-not-appear"
 		err := run(t.Context(), append(cmd, "--root", "api="+path, "--root", "api="+path))
 		if err == nil || strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "duplicate root") {

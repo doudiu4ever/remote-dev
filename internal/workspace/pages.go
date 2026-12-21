@@ -33,10 +33,15 @@ type cursor struct {
 }
 
 func NewPageStore() *PageStore { return &PageStore{idle: make(map[string]*cursor)} }
-func (p *PageStore) Close() {
+func (p *PageStore) Close()    { p.clear(true) }
+
+// Reset drops expired grants while the Worker holds its exclusive project lock.
+func (p *PageStore) Reset() { p.clear(false) }
+
+func (p *PageStore) clear(closeStore bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.closed = true
+	p.closed = p.closed || closeStore
 	for token, c := range p.idle {
 		delete(p.idle, token)
 		p.reserved--

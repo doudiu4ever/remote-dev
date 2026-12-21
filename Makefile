@@ -1,11 +1,55 @@
 GO ?= go
 ARCHES := amd64 arm64
+# The environment preserves leading whitespace that Make removes from VERSION=.
+ifneq ($(origin REMOTE_DEV_VERSION),undefined)
+VERSION := $(value REMOTE_DEV_VERSION)
+else
+VERSION := $(shell sed -n 's/^var version = "\(.*\)"/\1/p' routing.go)
+endif
+# A command-line VERSION= takes precedence. Preserve literal dollar signs.
+override VERSION := $(value VERSION)
+export VERSION
+# Keep the label intact in the program and manifest, but in one filename component.
+export PACKAGE_VERSION := $(subst /,%2F,$(subst %,%25,$(VERSION)))
+OUT ?= bin
+export OUT
+unexport CDPATH
 
-.PHONY: build test test-nat $(ARCHES)
+.PHONY: build package test test-nat check-version check-outputs $(ARCHES)
 build: $(ARCHES)
+	printf '%s\n' "$$VERSION" > "$$OUT/VERSION"
+	cd -P -- "$$OUT/." && sha256sum amd64/remote-dev arm64/remote-dev > checksums.sha256
 
-$(ARCHES):
-	CGO_ENABLED=0 GOOS=linux GOARCH=$@ $(GO) build -trimpath -ldflags="-s -w" -o bin/$@/remote-dev .
+check-version:
+	@sh scripts/check-version.sh >/dev/null
+
+# Both parallel compilers must wait for the entire release preflight.
+# Standalone architecture targets write only the selected executables.
+ifneq ($(filter build package,$(or $(MAKECMDGOALS),build)),)
+release_files := $(addsuffix /remote-dev,$(ARCHES)) VERSION checksums.sha256
+else
+release_files := $(addsuffix /remote-dev,$(filter $(ARCHES),$(MAKECMDGOALS)))
+endif
+
+# Create missing path components before testing files behind a possible "..".
+check-outputs:
+	@test -n "$$OUT" || { echo "OUT must be a nonempty directory path" >&2; exit 1; }
+	@if [ ! -d "$$OUT" ]; then \
+		sh scripts/check-version.sh >/dev/null && mkdir -p -- "$$OUT"; \
+	fi
+	@for file in $(release_files); do \
+		path="$$OUT/$$file"; \
+		if [ -L "$$path" ] || { [ -e "$$path" ] && [ ! -f "$$path" ]; }; then \
+			echo "invalid release output $$path" >&2; exit 1; \
+		fi; \
+	done
+
+$(ARCHES): check-outputs
+	@assignment=$$(sh scripts/check-version.sh) && \
+	CGO_ENABLED=0 GOOS=linux GOARCH=$@ $(GO) build -trimpath -ldflags="-s -w -X $$assignment" -o "$$OUT/$@/remote-dev" .
+
+package: build
+	bash scripts/package.sh "$$OUT" "dist/remote-dev-v$$PACKAGE_VERSION-linux.bin"
 
 test:
 	$(GO) mod verify

@@ -3,11 +3,12 @@ package main
 import (
 	"context"
 	"net"
-	"remote-dev/internal/workspace"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"remote-dev/internal/workspace"
 )
 
 // A silent network accepts writes but delivers nothing to the other end.
@@ -39,19 +40,16 @@ func heartbeatFixture(t *testing.T, route string) (*registry, *silentConn, *link
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	// Start at attach so the SSH case also runs over an in-memory pipe.
-	r := newRegistry(nil)
+	r := newRegistry("")
 	s := &hubSession{info: sessionInfo{ID: "original", Host: "edge", Route: route}, ctx: ctx, stop: cancel}
 	r.byHost["edge"] = s
-	var expected *hubSession
-	if route == directRoute {
-		expected = s
-	}
 	a, b := net.Pipe()
 	t.Cleanup(func() { a.Close() })
 	t.Cleanup(func() { b.Close() })
 	conn := &silentConn{Conn: a, closed: make(chan struct{})}
 	go worker(t.Context(), stream(b), nil)
-	go r.attach("edge", expected, stream(conn))
+	h := &hub{r: r}
+	go h.attach(ctx, device{Host: "edge", Route: route}, s, stream(conn), nil)
 	synctest.Wait()
 	live := r.get("edge")
 	if live == nil {

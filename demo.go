@@ -22,7 +22,7 @@ import (
 
 // This disposable SSH fixture accepts a single session on loopback. It never
 // executes commands. Only the exact production worker request selects the probe.
-func fixture(ctx context.Context, dir string, projects workspace.Specs) (string, error) {
+func fixture(ctx context.Context, dir string) (string, error) {
 	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", err
@@ -94,13 +94,13 @@ func fixture(ctx context.Context, dir string, projects workspace.Specs) (string,
 		defer ch.Close()
 		for req := range requests {
 			var data struct{ Command string }
-			if req.Type != "exec" || ssh.Unmarshal(req.Payload, &data) != nil || data.Command != workerCommand+projects.SSHArgs() {
+			if req.Type != "exec" || ssh.Unmarshal(req.Payload, &data) != nil || data.Command != "./remote-dev worker" {
 				req.Reply(false, nil)
 				continue
 			}
 			req.Reply(true, nil)
 			go ssh.DiscardRequests(requests)
-			worker(ctx, stream(ch), projects)
+			worker(ctx, stream(ch), nil)
 			return
 		}
 	}()
@@ -108,7 +108,7 @@ func fixture(ctx context.Context, dir string, projects workspace.Specs) (string,
 }
 
 func waitFor(ctx context.Context, r *registry, name string, up bool) error {
-	for (r.get(name) != nil) != up {
+	for up && r.get(name) == nil || !up && r.peer(name) != nil {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for %s online=%t: %w", name, up, ctx.Err())
@@ -130,7 +130,7 @@ func demo(parent context.Context) error {
 	ctx, stop := context.WithTimeout(parent, 30*time.Second)
 	defer stop()
 	keys := filepath.Join(dir, "keys")
-	if err := initKeys(keys, []string{"edge"}); err != nil {
+	if err := initHub(keys, defaultLife); err != nil {
 		return err
 	}
 	projects := make(map[string]workspace.Specs)
@@ -144,26 +144,46 @@ func demo(parent context.Context) error {
 		}
 		projects[host] = workspace.Specs{"demo": project}
 	}
-	config, err := fixture(ctx, dir, projects["build"])
+	config, err := fixture(ctx, dir)
 	if err != nil {
 		return err
 	}
-	hubDir := filepath.Join(keys, "hub")
-	h, err := startHub(ctx, hubDir, "127.0.0.1:0", config, nil)
+	hubDir := keys
+	h, err := startHub(ctx, hubDir, "127.0.0.1:0", config, "")
 	if err != nil {
 		return err
 	}
 	defer h.close()
-	if _, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "build", SSH: "demo-ssh", Roots: projects["build"]}}); err != nil {
+	d, err := newSSH("build", sshSettings{Alias: "demo-ssh"}, projects["build"])
+	if err != nil {
 		return err
 	}
-	edge, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "edge", Reverse: true}})
+	direct, err := h.reserve(d, d.Roots)
+	if err != nil {
+		return err
+	}
+	sshCmd := exec.CommandContext(direct.ctx, "ssh", "-F", config, "-oStrictHostKeyChecking=yes", "-oBatchMode=yes", "-T", "demo-ssh", "./remote-dev worker")
+	h.wg.Go(func() {
+		_ = h.attach(direct.ctx, d, direct, &mcp.CommandTransport{Command: sshCmd, MaxLineLength: maxFrame, TerminateDuration: time.Second}, nil)
+	})
+	ticket, err := h.invite("edge", "", false, time.Hour, projects["edge"])
+	if err != nil {
+		return err
+	}
+	node := filepath.Join(dir, "node")
+	if err = os.Mkdir(node, 0700); err != nil {
+		return err
+	}
+	if err = enroll(ctx, node, ticket); err != nil {
+		return err
+	}
+	edge, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "edge"}})
 	if err != nil {
 		return err
 	}
 	startReverse := func() context.CancelFunc {
 		child, cancel := context.WithCancel(ctx)
-		go func() { reverse(child, filepath.Join(keys, "edge"), h.ingress.Addr().String(), projects["edge"]) }()
+		go serveReverse(child, node)
 		return cancel
 	}
 	cut := startReverse()
@@ -259,12 +279,13 @@ func demo(parent context.Context) error {
 		return errors.New("close left a live route")
 	}
 	fmt.Println("PASS manual close removed the selected session")
-	reopened, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "edge", Reverse: true}})
+	reopened, err := admin(ctx, hubDir, adminRequest{Operation: "open", Open: openOptions{Host: "edge"}})
 	if err != nil {
 		return err
 	}
-	finish := startReverse()
-	defer finish()
+	if h.r.peer("edge") == nil {
+		return errors.New("standby device lost")
+	}
 	if err := waitFor(ctx, h.r, "edge", true); err != nil {
 		return err
 	}

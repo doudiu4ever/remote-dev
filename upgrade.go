@@ -1,0 +1,432 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sys/unix"
+
+	"remote-dev/internal/release"
+)
+
+const (
+	maxBinary = 128 << 20
+	// The package contains a version line and a two-architecture manifest.
+	maxReleaseMetadata = 64 << 10
+)
+
+type artifact struct {
+	data    []byte
+	hash    string
+	version string
+}
+
+func (h *hub) artifact(dir, arch string) (artifact, error) {
+	var pkg artifact
+	if dir == "" {
+		dir = h.binDir
+	}
+	if dir == "" || (arch != "amd64" && arch != "arm64") {
+		return pkg, errors.New("need --bin-dir and supported architecture")
+	}
+	name := arch + "/remote-dev"
+	// Append only fixed package names. Cleaning dir would change the meaning
+	// of a symlink followed by .. in an administrator-supplied path.
+	manifest, err := readReleaseFile(dir+"/checksums.sha256", maxReleaseMetadata)
+	if err != nil {
+		return pkg, err
+	}
+	for line := range strings.SplitSeq(string(manifest), "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[1] == name {
+			pkg.hash = f[0]
+		}
+	}
+	b, err := readReleaseFile(dir+"/VERSION", maxReleaseMetadata)
+	if err != nil {
+		return pkg, err
+	}
+	pkg.version, err = release.ParseVersion(b)
+	if err != nil {
+		return pkg, err
+	}
+	pkg.data, err = readReleaseFile(dir+"/"+name, maxBinary)
+	if err != nil {
+		return pkg, err
+	}
+	if pkg.hash != digest(pkg.data) {
+		return pkg, errors.New("invalid release or SHA-256 mismatch")
+	}
+	return pkg, nil
+}
+
+func readReleaseFile(path string, limit int64) ([]byte, error) {
+	// Avoid opening special files. A FIFO substituted after Stat must not
+	// block Open while the Hub holds the device's operation slot.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("expected a regular file: %s", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err = f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("expected a regular file: %s", path)
+	}
+	size := info.Size()
+	if size <= 0 || size > limit {
+		return nil, fmt.Errorf("invalid size %d for %s (expected 1 to %d bytes)", size, path, limit)
+	}
+	// One extra byte detects growth after Stat without growing the buffer.
+	data := make([]byte, size+1)
+	n, err := io.ReadFull(f, data)
+	if err != nil && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	if int64(n) != size {
+		return nil, fmt.Errorf("file size changed during read: %s", path)
+	}
+	return data[:n], nil
+}
+
+// Repair only the running build, without stopping the sole working process
+// when its on-disk entry point is missing. New builds still require a trial.
+func (w *workerRuntime) ensureInstalled(ctx context.Context, _ *mcp.CallToolRequest, want build) (*mcp.CallToolResult, ack, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.ready || w.activated || want.Hash == "" || want.Hash != runningDigest() || want.Version != version {
+		return nil, ack{}, errors.New("running Worker build changed")
+	}
+	path := filepath.Join(w.dir, "remote-dev")
+	info, err := os.Lstat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, ack{}, errors.New("invalid Worker entry point")
+		}
+		if checkWorkerExecutable(path) == nil {
+			data, err := readReleaseFile(path, maxBinary)
+			if err == nil && digest(data) == want.Hash {
+				// Retry a directory sync that may have failed after a repair.
+				return nil, ack{true}, syncDirectory(w.dir)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, ack{}, err
+	}
+	data, err := readReleaseFile("/proc/self/exe", maxBinary)
+	if err != nil || digest(data) != want.Hash {
+		return nil, ack{}, errors.New("cannot verify the running Worker executable")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, ack{}, err
+	}
+	if err := writeAtomic(path, data, 0700); err != nil {
+		return nil, ack{}, err
+	}
+	if err := checkWorkerExecutable(path); err != nil {
+		return nil, ack{}, err
+	}
+	return nil, ack{true}, nil
+}
+
+type segment struct {
+	Hash    string `json:"hash"`
+	Version string `json:"version"`
+	Offset  int    `json:"offset"`
+	Data    string `json:"data"`
+	Last    bool   `json:"last"`
+}
+
+type upload struct {
+	f             *os.File
+	offset        int
+	hash, version string
+}
+
+func (u *upload) cleanup() { u.f.Close(); os.Remove(u.f.Name()) }
+
+// Called only by the supervisor while holding the exclusive installation lock.
+func clearAbandonedUploads(dir string) error {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		name := file.Name()
+		if name != "next" && !uploadName.MatchString(name) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+var uploadName = regexp.MustCompile(`^\.upload-[0-9]+$`)
+
+func (w *workerRuntime) clearUploadLocked() {
+	if w.idle != nil {
+		w.idle.Stop()
+		w.idle = nil
+	}
+	if w.upload != nil {
+		w.upload.cleanup()
+		w.upload = nil
+	}
+	if w.staged.Hash != "" {
+		os.Remove(filepath.Join(updates(w.dir), "next"))
+		w.staged = build{}
+	}
+}
+
+// An administrator may abandon an upload without dropping the device itself.
+func (w *workerRuntime) expireAfterIdleLocked() {
+	if w.idle != nil {
+		w.idle.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(45*time.Second, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.idle == timer {
+			w.clearUploadLocked()
+		}
+	})
+	w.idle = timer
+}
+
+func (w *workerRuntime) stage(ctx context.Context, _ *mcp.CallToolRequest, in segment) (*mcp.CallToolResult, ack, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	fail := func() (*mcp.CallToolResult, ack, error) {
+		if !w.activated {
+			w.clearUploadLocked()
+		}
+		return nil, ack{}, errors.New("invalid or unverifiable worker update")
+	}
+	raw, err := base64.StdEncoding.DecodeString(in.Data)
+	if err != nil || w.activated || !w.ready || len(raw) == 0 || in.Offset < 0 || in.Offset > maxBinary-len(raw) {
+		return fail()
+	}
+	if in.Offset == 0 {
+		w.clearUploadLocked()
+		f, err := os.CreateTemp(updates(w.dir), ".upload-*")
+		if err != nil {
+			return fail()
+		}
+		w.upload = &upload{f: f, hash: in.Hash, version: in.Version}
+	}
+	u := w.upload
+	if u == nil || u.offset != in.Offset || u.hash != in.Hash || u.version != in.Version {
+		return fail()
+	}
+	if _, err := u.f.Write(raw); err != nil {
+		return fail()
+	}
+	u.offset += len(raw)
+	if in.Last {
+		if u.f.Chmod(0700) != nil || u.f.Sync() != nil || u.f.Close() != nil {
+			return fail()
+		}
+		b, err := os.ReadFile(u.f.Name())
+		if err != nil || digest(b) != u.hash {
+			return fail()
+		}
+		check, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		v, err := exec.CommandContext(check, u.f.Name(), "version").Output()
+		if err != nil || strings.TrimSpace(string(v)) != in.Version {
+			return fail()
+		}
+		if os.Rename(u.f.Name(), filepath.Join(updates(w.dir), "next")) != nil {
+			return fail()
+		}
+		w.staged = build{u.hash, u.version}
+		w.upload = nil
+	}
+	w.expireAfterIdleLocked()
+	return nil, ack{true}, nil
+}
+
+var errUpgradeSync = errors.New("new Worker running, upgrade directory sync failed")
+
+func (h *hub) replacement(ctx context.Context, name string, old *peer, want, hash string) error {
+	for {
+		r := h.r
+		r.mu.RLock()
+		p, s := r.peers[name], r.byHost[name]
+		ok := p != old && r.onlineLocked(name) && (s == nil || s.live != nil)
+		r.mu.RUnlock()
+		if ok {
+			if p.version != want || hash != "" && p.hash != hash {
+				return fmt.Errorf("upgrade failed, different build active (version %s)", p.version)
+			}
+			if p.syncFailed {
+				return errUpgradeSync
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (h *hub) upgrade(ctx context.Context, d device, dir string, ask promptFunc, progress func() error) error {
+	if !d.active() {
+		return errors.New("device not registered")
+	}
+	if d.Route == directRoute {
+		return h.upgradeSSH(ctx, d, dir, ask, progress)
+	}
+	pkg, err := h.artifact(dir, d.Arch)
+	if err != nil {
+		return err
+	}
+	r := h.r
+	r.mu.RLock()
+	p := r.peers[d.Host]
+	online := r.onlineLocked(d.Host)
+	r.mu.RUnlock()
+	if !online {
+		return errors.New("reverse device must be online")
+	}
+	want := build{pkg.hash, pkg.version}
+	current := build{p.hash, p.version}
+	if current == want {
+		if p.syncFailed {
+			return errUpgradeSync
+		}
+	} else {
+		lastProgress := time.Now()
+		for offset := 0; offset < len(pkg.data); {
+			end := min(offset+32*1024, len(pkg.data))
+			chunk := segment{pkg.hash, pkg.version, offset, base64.StdEncoding.EncodeToString(pkg.data[offset:end]), end == len(pkg.data)}
+			out, err := invoke[ack](ctx, p.base.session, "stage", chunk)
+			if err != nil || !out.OK {
+				return errors.New("worker rejected or interrupted the transfer")
+			}
+			offset = end
+			if time.Since(lastProgress) >= 15*time.Second {
+				if err := progress(); err != nil {
+					return err
+				}
+				lastProgress = time.Now()
+			}
+		}
+		// A short-lived identity may be close to expiry after a slow upload.
+		if time.Until(time.Unix(r.snapshot(d.Host).Expires, 0)) < 25*time.Second {
+			if err := h.rotate(p); err != nil {
+				return err
+			}
+		}
+	}
+	// The running build is also the supervisor's rollback target. Verify it
+	// after any long transfer, before allowing the current process to exit.
+	out, err := invoke[ack](ctx, p.base.session, "ensure_installed", current)
+	if err != nil {
+		return fmt.Errorf("cannot confirm installed Worker: %w", err)
+	}
+	if !out.OK {
+		return errors.New("Worker installation not confirmed")
+	}
+	r.mu.Lock()
+	if r.peers[d.Host] != p || !r.onlineLocked(d.Host) || ctx.Err() != nil {
+		r.mu.Unlock()
+		return errors.New("device disconnected before activation")
+	}
+	if current == want {
+		r.mu.Unlock()
+		return nil
+	}
+	r.trials[d.Host] = want
+	r.mu.Unlock()
+	defer func() { r.mu.Lock(); delete(r.trials, d.Host); r.mu.Unlock() }()
+	// A lost activation response has an unknown outcome. Reconnect and check
+	// the actual build, just as for an acknowledged activation.
+	_, _ = invoke[ack](ctx, p.base.session, "activate", want)
+	p.cancel()
+	wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	return h.replacement(wait, d.Host, p, pkg.version, pkg.hash)
+}
+
+// A reconnect launches only the digest selected by the device registry.
+func (h *hub) upgradeSSH(ctx context.Context, d device, dir string, ask promptFunc, progress func() error) error {
+	r := h.r
+	r.mu.RLock()
+	old, s := r.peers[d.Host], r.byHost[d.Host]
+	var pw []byte
+	if s != nil {
+		pw = append(pw, s.password...)
+	}
+	r.mu.RUnlock()
+	if s != nil {
+		defer clear(pw)
+		if old == nil {
+			return errors.New("wait for session to reconnect")
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(s.ctx, cancel)
+		defer stop()
+	} else {
+		var err error
+		pw, err = h.credentials(ctx, d, ask)
+		if err != nil {
+			return err
+		}
+		defer clear(pw)
+	}
+	pkg, err := h.artifact(dir, d.Arch)
+	if err != nil {
+		return err
+	}
+	// A running Worker can outlive its executable. Check the file used for
+	// reconnects even when the current process needs no restart.
+	if err = h.deploy(ctx, &d, pw, &pkg, progress); err != nil {
+		return err
+	}
+	if old != nil && old.hash == pkg.hash && old.version == pkg.version {
+		r.mu.RLock()
+		online := r.peers[d.Host] == old && r.onlineLocked(d.Host) && r.byHost[d.Host] == s && s != nil && s.live != nil
+		r.mu.RUnlock()
+		if !online {
+			return errors.New("SSH session changed or disconnected during upgrade")
+		}
+		return nil
+	}
+	_, err = h.startSSH(ctx, d, pw, s, old, false)
+	if errors.Is(err, errDirectorySync) {
+		return fmt.Errorf("new SSH build selected, persistence uncertain: %w", err)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("upgrade failed, previous version restored: %w", err)
+	}
+	return nil
+}
