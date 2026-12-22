@@ -1,7 +1,8 @@
-// Package workspace confines read-only operations to operator-selected directories.
+// Package workspace confines file operations to operator-selected directories.
 package workspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -67,6 +68,10 @@ func OpenRoots(specs Specs) (Directories, error) {
 		root, err := openAbsoluteDirectory(dir)
 		if err != nil {
 			roots.Close()
+			// Classify a timeout without propagating the authorized path.
+			if errors.Is(err, unix.ETIMEDOUT) {
+				return nil, context.DeadlineExceeded
+			}
 			return nil, fmt.Errorf("cannot open workspace root %s", alias)
 		}
 		roots[alias] = root
@@ -95,9 +100,23 @@ func openAbsoluteDirectory(dir string) (*os.Root, error) {
 		fd = next
 	}
 	defer unix.Close(fd)
+	// O_PATH and opening a readable directory do not imply that a command
+	// can enter it. Validate before replacing a grant with running tasks.
+	if err := directoryAccess(fd, unix.X_OK); err != nil {
+		return nil, err
+	}
 	// Go accepts a path rather than an open descriptor for OpenRoot. Linux
 	// procfs resolves this path to the directory pinned by our final fd.
 	return os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", fd))
+}
+
+func directoryAccess(fd int, access uint32) error {
+	err := unix.Faccessat2(fd, ".", access, unix.AT_EACCESS)
+	if err == unix.ENOSYS && os.Getuid() == os.Geteuid() && os.Getgid() == os.Getegid() {
+		// Zero flags use the kernel syscall, including ACL and mount checks.
+		return unix.Faccessat(fd, ".", access, 0)
+	}
+	return err
 }
 
 type Location struct {

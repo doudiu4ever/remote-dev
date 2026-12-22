@@ -28,6 +28,7 @@ type openRoot struct {
 }
 
 type handleInfo struct {
+	Access     string `json:"access"`
 	Host       string `json:"host"`
 	Generation uint64 `json:"generation"`
 	Root       string `json:"root"`
@@ -36,10 +37,10 @@ type handleInfo struct {
 
 // Allocate one opaque handle per alias at attach, so repeated opens (including
 // short-lived CLI sessions) consume no additional state. Reconnect rotates all.
-func makeWorkspaces(host string, gen uint64, names []string) map[string]handleInfo {
+func makeWorkspaces(host string, gen uint64, names []string, access string) map[string]handleInfo {
 	m := make(map[string]handleInfo, len(names))
 	for _, name := range names {
-		m[name] = handleInfo{host, gen, name, host + "." + rand.Text()}
+		m[name] = handleInfo{access, host, gen, name, host + "." + rand.Text()}
 	}
 	return m
 }
@@ -72,7 +73,7 @@ func (r *registry) workspaceTools(s *mcp.Server) {
 			}
 			return nil, rootList{l.Host, l.Generation, workspace.SortedNames(l.workspaces)}, nil
 		})
-	mcp.AddTool(s, tool("open_workspace", "Open a read-only project. Reopen after disconnect or reconnect."),
+	mcp.AddTool(s, tool("open_workspace", "Open an authorized project; check access (read/write/exec). Reopen after disconnect or reconnect."),
 		func(_ context.Context, _ *mcp.CallToolRequest, in openRoot) (*mcp.CallToolResult, handleInfo, error) {
 			l := r.get(in.Host)
 			if l == nil {
@@ -97,7 +98,7 @@ type workerRequest[T any] struct {
 
 // By the time JSON is decoded into a Go struct, zero and omission would
 // be indistinguishable. Apply the same bounds at both MCP boundaries.
-func projectTool[I any](name, desc string) *mcp.Tool {
+func projectSchema[I any](name string) *jsonschema.Schema {
 	schema, err := jsonschema.For[I](nil)
 	if err != nil {
 		panic(err)
@@ -122,8 +123,12 @@ func projectTool[I any](name, desc string) *mcp.Tool {
 		params.Properties["path"].Description = "Path of a regular file relative to the project"
 		params.Not = &jsonschema.Schema{Required: []string{"offset", "start_line"}}
 	}
+	return schema
+}
+
+func projectTool[I any](name, desc string) *mcp.Tool {
 	t := tool(name, desc)
-	t.InputSchema = schema
+	t.InputSchema = projectSchema[I](name)
 	return t
 }
 
@@ -131,10 +136,14 @@ func projectTool[I any](name, desc string) *mcp.Tool {
 // wait independently, and hold a slot until the write actually completes
 // or the existing heartbeat/session cleanup interrupts the transport.
 func (l *link) callWorkspace(ctx context.Context, name string, in any) (json.RawMessage, error) {
+	return l.callWithSlots(ctx, name, in, l.workspaceCalls)
+}
+
+func (l *link) callWithSlots(ctx context.Context, name string, in any, slots chan struct{}) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, toolTimeout)
 	defer cancel()
 	select {
-	case l.workspaceCalls <- struct{}{}:
+	case slots <- struct{}{}:
 	default:
 		return nil, workspace.ErrBusy
 	}
@@ -145,7 +154,7 @@ func (l *link) callWorkspace(ctx context.Context, name string, in any) (json.Raw
 	done := make(chan response, 1)
 	go func() {
 		raw, err := invoke[json.RawMessage](ctx, l.session, name, in)
-		<-l.workspaceCalls
+		<-slots
 		done <- response{raw, err}
 	}()
 	select {
@@ -242,6 +251,7 @@ func workspaceCLI(ctx context.Context, op string, args []string) error {
 		fs.Int64Var(&read.Offset, "offset", 0, "byte offset")
 		fs.StringVar(&read.Cursor, "cursor", "", "optional next_cursor for an unchanged file with --offset and --end-line")
 		fs.IntVar(&read.Limit, "limit", 0, "maximum bytes, up to 8192")
+		fs.BoolVar(&read.WithHash, "hash", false, "return whole-file SHA-256")
 		fs.BoolVar(&read.Base64, "base64", false, "always return Base64")
 	case "search":
 		fs.StringVar(&search.Query, "query", "", "text to find")

@@ -27,6 +27,7 @@ type adminRequest struct {
 	// Local callbacks on either side of the socket, never serialized.
 	saveInvite func(invitation) error
 	progress   func() error
+	Force      bool
 	Operation  string
 	ID         string
 	All        bool
@@ -192,7 +193,7 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 		}
 		d, err = newSSH(host, *req.SSH, roots)
 		if err == nil {
-			s, err = h.connectSSH(ctx, d, roots, true, ask, req.progress)
+			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, true, ask, req.progress)
 			if err != nil && r.snapshot(host).ID != d.ID {
 				os.Remove(h.hostKeys(d))
 			}
@@ -205,12 +206,12 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 			if r.hasSession(host) {
 				return out, errors.New("SSH session already open")
 			}
-			s, err = h.connectSSH(ctx, d, roots, false, ask, nil)
+			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, false, ask, nil)
 		} else {
 			s, err = h.open(req.Open)
 		}
 	case "roots":
-		s, err = r.change(host, roots)
+		s, err = r.changeRoots(host, roots, req.Force)
 	case "invite":
 		_, err := h.issueInvite(host, req.Address, req.Approval, req.TTL, roots, req.saveInvite)
 		return out, err
@@ -424,6 +425,7 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 	req := adminRequest{Operation: sub}
 	dir := fs.String("dir", os.Getenv("REMOTE_DEV_DIR"), "Hub private directory")
 	var roots rootFlags
+	var write, execute bool
 	var ssh sshSettings
 	var timeout time.Duration
 	var outFile string
@@ -452,6 +454,13 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 		switch sub {
 		case "open", "roots", "update", "add", "invite":
 			roots.register(fs)
+		}
+		if sub == "open" || sub == "add" {
+			fs.BoolVar(&write, "writable", false, "allow file edits for this session")
+			fs.BoolVar(&execute, "exec", false, "allow editing and full Worker account commands for this session")
+		}
+		if sub == "roots" {
+			fs.BoolVar(&req.Force, "force", false, "stop running tasks after validating replacement roots")
 		}
 		switch sub {
 		case "show":
@@ -521,6 +530,15 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 			return err
 		}
 		*p = v
+	}
+	if write && execute {
+		return errors.New("use either --writable or --exec")
+	}
+	if write {
+		req.Open.Access = accessWrite
+	}
+	if execute {
+		req.Open.Access = accessExec
 	}
 	req.Open.Roots = roots.specs
 	if sub == "wait" {
@@ -601,6 +619,9 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 		}
 		if out.Session == nil {
 			return enc.Encode(ack{true})
+		}
+		if op == "session close" && out.Session.Route == directRoute && out.Session.Access == accessExec && out.Session.Generation != 0 {
+			fmt.Fprintln(os.Stderr, sshCleanupNotice)
 		}
 		if sub != "wait" || out.Session.State == "online" {
 			return enc.Encode(out.Session)

@@ -448,7 +448,7 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 	}
 	var live *link
 	if s != nil {
-		live, err = prepareGrant(p, roots)
+		live, err = prepareGrant(p, configuration{Roots: roots, Access: s.info.Access, Force: true})
 		if err != nil {
 			return zero, err
 		}
@@ -485,7 +485,7 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 	return s.info, err
 }
 
-func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, add bool, ask promptFunc, progress func() error) (sessionInfo, error) {
+func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, access string, add bool, ask promptFunc, progress func() error) (sessionInfo, error) {
 	var zero sessionInfo
 	pw, err := h.credentials(ctx, d, ask)
 	if err != nil {
@@ -508,7 +508,7 @@ func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, a
 	if ctx.Err() != nil {
 		return zero, ctx.Err()
 	}
-	s, err := h.reserve(d, roots)
+	s, err := h.reserveAccess(d, roots, access)
 	if err != nil {
 		return zero, err
 	}
@@ -518,6 +518,8 @@ func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, a
 	}
 	return info, err
 }
+
+const sshCleanupNotice = "SSH command termination unconfirmed. If commands were running, check the remote processes."
 
 // Every successful connection gets a fresh retry budget. On handoff the old
 // peer exits without reconnecting or invalidating the new authorization.

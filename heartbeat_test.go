@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"log"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -10,6 +14,21 @@ import (
 
 	"remote-dev/internal/workspace"
 )
+
+func TestSSHInputEndsWorkerLifetime(t *testing.T) {
+	for _, cause := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		r, w := io.Pipe()
+		input := workerInput{r, cancel}
+		w.CloseWithError(cause)
+		_, err := input.Read(make([]byte, 1))
+		input.Close()
+		if err != cause || context.Cause(ctx) != cause {
+			t.Fatal("input did not propagate disconnect", err, context.Cause(ctx))
+		}
+		cancel(nil)
+	}
+}
 
 // A silent network accepts writes but delivers nothing to the other end.
 // Leave both processes and the connection alive until the Hub decides to close it.
@@ -37,11 +56,17 @@ func (s *silentConn) Close() error {
 
 func heartbeatFixture(t *testing.T, route string) (*registry, *silentConn, *link) {
 	t.Helper()
+	return heartbeatGrant(t, route, accessRead)
+}
+
+func heartbeatGrant(t *testing.T, route, access string) (*registry, *silentConn, *link) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	// Start at attach so the SSH case also runs over an in-memory pipe.
 	r := newRegistry("")
-	s := &hubSession{info: sessionInfo{ID: "original", Host: "edge", Route: route}, ctx: ctx, stop: cancel}
+	sessionCtx, stop := context.WithCancel(ctx)
+	s := &hubSession{info: sessionInfo{ID: "original", Host: "edge", Route: route, Access: access}, ctx: sessionCtx, stop: stop}
 	r.byHost["edge"] = s
 	a, b := net.Pipe()
 	t.Cleanup(func() { a.Close() })
@@ -108,6 +133,36 @@ func TestCloseDuringHeartbeat(t *testing.T) {
 			t.Fatalf("closed route came back: %+v, %v", info, err)
 		}
 	})
+}
+
+func TestReverseCleanupNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name, access string
+		lost         bool
+		want         int
+	}{
+		{"lost", accessExec, true, 1},
+		{"confirmed", accessExec, false, 0},
+		{"read-only", accessRead, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			defer log.SetOutput(log.Writer())
+			log.SetOutput(&logs)
+			synctest.Test(t, func(t *testing.T) {
+				r, conn, _ := heartbeatGrant(t, reverseRoute, tc.access)
+				conn.drop.Store(tc.lost)
+				info, err := r.closeSession("original")
+				if err != nil || info.State != "closed" || r.get("edge") != nil {
+					t.Fatal("gateway did not revoke immediately", info, err)
+				}
+				advanceClock(2 * toolTimeout)
+			})
+			if strings.Count(logs.String(), "host=edge session=original reverse command termination unconfirmed") != tc.want {
+				t.Fatal("unexpected cleanup diagnostic", logs.String())
+			}
+		})
+	}
 }
 
 func TestHeartbeatBlockedWrite(t *testing.T) {

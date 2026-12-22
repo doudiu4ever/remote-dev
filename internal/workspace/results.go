@@ -13,7 +13,7 @@ import (
 
 // A successful tools/call does not guarantee a structured payload. Validate
 // required fields before typed decoding can turn missing data into an EOF.
-func ResultDecoder[I any, O interface{ valid(I) bool }]() func(json.RawMessage, I) (O, error) {
+func StructuredDecoder[O any]() func(json.RawMessage) (O, error) {
 	schema, err := jsonschema.For[O](nil)
 	if err != nil {
 		panic(err)
@@ -22,11 +22,23 @@ func ResultDecoder[I any, O interface{ valid(I) bool }]() func(json.RawMessage, 
 	if err != nil {
 		panic(err)
 	}
-	return func(raw json.RawMessage, in I) (O, error) {
+	return func(raw json.RawMessage) (O, error) {
 		var v any
 		var out O
 		if len(raw) > MaxResult || json.Unmarshal(raw, &v) != nil || resolved.Validate(v) != nil ||
-			json.Unmarshal(raw, &out) != nil || !out.valid(in) {
+			json.Unmarshal(raw, &out) != nil {
+			var zero O
+			return zero, errors.New("invalid workspace response")
+		}
+		return out, nil
+	}
+}
+
+func ResultDecoder[I any, O interface{ valid(I) bool }]() func(json.RawMessage, I) (O, error) {
+	decode := StructuredDecoder[O]()
+	return func(raw json.RawMessage, in I) (O, error) {
+		out, err := decode(raw)
+		if err != nil || !out.valid(in) {
 			var zero O
 			return zero, errors.New("invalid workspace response")
 		}
@@ -86,6 +98,9 @@ func (out SearchPage) valid(in SearchInput) bool {
 }
 
 func (out FileChunk) valid(in ReadInput) bool {
+	if in.WithHash && !IsHash(out.SHA256) || !in.WithHash && out.SHA256 != "" {
+		return false
+	}
 	if out.Offset < 0 || out.NextOffset < 0 || in.StartLine <= 1 && out.Offset != in.Offset {
 		return false
 	}
@@ -131,4 +146,78 @@ func (out FileChunk) valid(in ReadInput) bool {
 		return false
 	}
 	return out.NextOffset == 0 || n > 0 && out.NextOffset-out.Offset == int64(n)
+}
+
+// ValidMutationResult checks the acknowledgement against the requested paths
+// when the caller has the mutation. The Hub never buffers an entire upload.
+func ValidMutationResult(op string, m *Mutation, result *MutationResult) bool {
+	if result == nil || len(result.Files) == 0 || len(result.Files) > MaxActions {
+		return false
+	}
+	var plan []action
+	if m != nil {
+		var err error
+		plan, err = m.plan(op)
+		if err != nil || len(plan) != len(result.Files) {
+			return false
+		}
+	}
+	single := op == "write_file" || op == "edit_file"
+	failed := false
+	for i, f := range result.Files {
+		if projectPath(f.Path) != nil || f.Path == "." || f.To != "" && (projectPath(f.To) != nil || f.To == ".") {
+			return false
+		}
+		if single && (len(result.Files) != 1 || f.To != "") {
+			return false
+		}
+		if plan != nil && (plan[i].name != f.Path || plan[i].to != f.To) {
+			return false
+		}
+		switch f.State {
+		case "applied", "copied_source_retained":
+			if failed {
+				return false
+			}
+			if f.State == "copied_source_retained" {
+				if f.To == "" || plan != nil && len(plan[i].hunks) == 0 {
+					return false
+				}
+				failed = true
+			}
+			if plan != nil {
+				a := plan[i]
+				switch a.kind {
+				case "delete":
+					if f.Hash != "" {
+						return false
+					}
+					continue
+				case "add", "overwrite":
+					if f.Hash != Hash([]byte(a.content)) {
+						return false
+					}
+				case "update":
+					if len(a.hunks) == 0 && a.base != f.Hash {
+						return false
+					}
+				}
+			}
+			if (plan != nil || single || f.To != "" || f.Hash != "") && !IsHash(f.Hash) {
+				return false
+			}
+		case "failed":
+			if failed || f.Hash != "" {
+				return false
+			}
+			failed = true
+		case "not_executed":
+			if !failed || f.Hash != "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return failed == (result.Failure != "")
 }

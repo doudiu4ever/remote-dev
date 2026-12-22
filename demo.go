@@ -209,7 +209,7 @@ func demo(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(tools.Tools) != 7 {
+	if len(tools.Tools) != 17 {
 		return errors.New("unexpected gateway surface")
 	}
 	inv, err := invoke[inventory](ctx, session, "list_hosts", empty{})

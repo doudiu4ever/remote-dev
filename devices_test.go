@@ -473,7 +473,7 @@ func TestRejectedTrialKeepsAuthorization(t *testing.T) {
 }
 
 func TestReplacingGrantReleasesPagination(t *testing.T) {
-	w := &projects{pages: workspace.NewPageStore()}
+	w := newProjects(t.Context(), nil)
 	defer w.close()
 	dir := t.TempDir()
 	for _, name := range []string{"a", "b"} {
@@ -482,7 +482,7 @@ func TestReplacingGrantReleasesPagination(t *testing.T) {
 		}
 	}
 	for _, grant := range []string{"first", "second"} {
-		_, out, err := w.configure(t.Context(), nil, configuration{grant, workspace.Specs{"api": dir}})
+		_, out, err := w.configure(t.Context(), nil, configuration{Grant: grant, Roots: workspace.Specs{"api": dir}})
 		if err != nil || out.Rejected {
 			t.Fatal("configure", err)
 		}
@@ -1439,7 +1439,7 @@ func TestTrialCannotRestoreClosedGrant(t *testing.T) {
 	if _, err = h.r.closeSession(info.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = h.r.configure(p, nil, nil, false); err != nil {
+	if err = h.r.resetPeer(p); err != nil {
 		t.Fatal(err)
 	}
 	if candidate, err := h.r.prepareTrial(p, stale, roots); err != nil || candidate != nil {

@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -62,15 +64,17 @@ const (
 )
 
 type workerRuntime struct {
-	dir       string
-	mu        sync.Mutex
-	cred      credentials
-	ready     bool
-	upload    *upload
-	idle      *time.Timer
-	staged    build
-	activated bool
-	trial     bool
+	validating      *atomic.Bool
+	needsSupervisor bool
+	dir             string
+	mu              sync.Mutex
+	cred            credentials
+	ready           bool
+	upload          *upload
+	idle            *time.Timer
+	staged          build
+	activated       bool
+	trial           bool
 }
 
 func (w *workerRuntime) register(s *mcp.Server) {
@@ -158,17 +162,26 @@ func (w *workerRuntime) activate(_ context.Context, _ *mcp.CallToolRequest, in b
 // Hub sends heartbeats on idle transports, including on standby devices.
 type timedConn struct {
 	net.Conn
-	idle time.Duration
+	idle         time.Duration
+	disconnected context.CancelFunc
 }
 
 func (c timedConn) Read(b []byte) (int, error) {
 	c.SetReadDeadline(time.Now().Add(c.idle))
-	return c.Conn.Read(b)
+	n, err := c.Conn.Read(b)
+	if err != nil {
+		c.disconnected()
+	}
+	return n, err
 }
 
 func (c timedConn) Write(b []byte) (int, error) {
 	c.SetWriteDeadline(time.Now().Add(min(c.idle, 30*time.Second)))
-	return c.Conn.Write(b)
+	n, err := c.Conn.Write(b)
+	if err != nil {
+		c.disconnected()
+	}
+	return n, err
 }
 
 var errUntrusted = errors.New("device rejected or expired; pair again")
@@ -214,7 +227,11 @@ func (w *workerRuntime) dial(ctx context.Context) error {
 	}
 	life := leaf.NotAfter.Sub(leaf.NotBefore) - certificateBackdate
 	idle := min(54*time.Second, 4*heartbeatInterval(life))
-	err = worker(ctx, stream(timedConn{conn, idle}), w)
+	// Transport loss precedes MCP shutdown when existing handlers are
+	// blocked. Cancel this connection's jobs without stopping the supervisor.
+	connected, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	err = worker(connected, stream(timedConn{conn, idle, disconnect}), w)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.activated {
@@ -300,14 +317,23 @@ func installWorker(ctx context.Context, dir string, inv invitation) error {
 	return err
 }
 
+// A live upgrade replaces serve, but not the already-running supervisor.
+// A pre-0.6 supervisor cannot give serve time to close command groups.
+const supervisorEnv = "REMOTE_DEV_JOB_SUPERVISOR_PID"
+
 func serveReverse(ctx context.Context, dir string) error {
+	parent := os.Getppid()
+	needsSupervisor := parent <= 1 || os.Getenv(supervisorEnv) != strconv.Itoa(parent)
 	delay := time.Second
+	// A directory lookup can remain in the kernel across retries. A new
+	// transport in this process must not start a second outstanding lookup.
+	var validating atomic.Bool
 	for ctx.Err() == nil {
 		_, trialErr := os.Stat(filepath.Join(updates(dir), "trial"))
 		if trialErr != nil && !os.IsNotExist(trialErr) {
 			return trialErr
 		}
-		w := &workerRuntime{dir: dir, trial: trialErr == nil}
+		w := &workerRuntime{dir: dir, trial: trialErr == nil, needsSupervisor: needsSupervisor, validating: &validating}
 		if err := loadJSON(filepath.Join(dir, "device.json"), &w.cred); err != nil {
 			return err
 		}
@@ -383,6 +409,16 @@ func supervise(ctx context.Context, dir string) error {
 	for ctx.Err() == nil {
 		child, stop := context.WithCancel(ctx)
 		cmd := exec.CommandContext(child, launch, "serve", "--dir", dir)
+		cmd.Env = append(os.Environ(), supervisorEnv+"="+strconv.Itoa(os.Getpid()))
+		// A normal supervisor stop must let serve close its grant and jobs.
+		// Keep the existing hard deadline for unconfirmed upgrade probes.
+		cmd.Cancel = func() error {
+			if ctx.Err() == nil {
+				return cmd.Process.Kill()
+			}
+			return cmd.Process.Signal(syscall.SIGTERM)
+		}
+		cmd.WaitDelay = toolTimeout + 2*time.Second
 		cmd.Stderr = os.Stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 		var timeout *time.Timer

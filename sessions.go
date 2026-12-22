@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"remote-dev/internal/jobs"
 	"remote-dev/internal/workspace"
 )
 
@@ -22,12 +23,20 @@ const (
 	historyLimit = 64
 )
 
+const (
+	accessRead  = "read"
+	accessWrite = "write"
+	accessExec  = "exec"
+)
+
 type openOptions struct {
-	Host  string          `json:"host"`
-	Roots workspace.Specs `json:"roots,omitempty"`
+	Access string          `json:"access,omitempty"`
+	Host   string          `json:"host"`
+	Roots  workspace.Specs `json:"roots,omitempty"`
 }
 
 type sessionInfo struct {
+	Access     string     `json:"access"`
 	ID         string     `json:"id"`
 	Host       string     `json:"host"`
 	Route      string     `json:"route"`
@@ -53,15 +62,17 @@ type hubSession struct {
 // A peer lives for one physical connection. An immutable link is published to
 // the gateway only after the Worker has applied the current authorization.
 type peer struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	cancel     context.CancelFunc
-	close      func()
-	base       *link
-	ready      bool
-	syncFailed bool
-	hash       string
-	version    string
+	mu            sync.Mutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	close         func()
+	base          *link
+	ready         bool
+	revokePending bool   // protected by registry.mu, consumed under peer.mu
+	execSession   string // published execution grant awaiting cleanup, protected by registry.mu
+	syncFailed    bool
+	hash          string
+	version       string
 }
 
 type registry struct {
@@ -97,6 +108,16 @@ func (r *registry) peer(name string) *peer {
 }
 
 func (h *hub) reserve(d device, roots workspace.Specs) (*hubSession, error) {
+	return h.reserveAccess(d, roots, accessRead)
+}
+
+func (h *hub) reserveAccess(d device, roots workspace.Specs, access string) (*hubSession, error) {
+	if access == "" {
+		access = accessRead
+	}
+	if access != accessRead && access != accessWrite && access != accessExec {
+		return nil, errors.New("invalid session access")
+	}
 	if roots == nil {
 		roots = d.Roots
 	}
@@ -125,7 +146,7 @@ func (h *hub) reserve(d device, roots workspace.Specs) (*hubSession, error) {
 		return nil, errors.New("device already has an active session")
 	}
 	ctx, stop := context.WithCancel(h.ctx)
-	s := &hubSession{ctx: ctx, stop: stop, roots: roots, info: sessionInfo{ID: rand.Text(), Opened: time.Now(), Host: d.Host, Route: d.Route, State: "waiting"}}
+	s := &hubSession{ctx: ctx, stop: stop, roots: roots, info: sessionInfo{Access: access, ID: rand.Text(), Opened: time.Now(), Host: d.Host, Route: d.Route, State: "waiting"}}
 	if d.Route == directRoute {
 		s.info.State = "connecting"
 	}
@@ -139,7 +160,7 @@ func (h *hub) open(o openOptions) (sessionInfo, error) {
 	if d.Route != reverseRoute || h.ingress == nil {
 		return sessionInfo{}, errors.New("reverse device unavailable")
 	}
-	s, err := h.reserve(d, o.Roots)
+	s, err := h.reserveAccess(d, o.Roots, o.Access)
 	if err != nil {
 		return sessionInfo{}, err
 	}
@@ -148,7 +169,7 @@ func (h *hub) open(o openOptions) (sessionInfo, error) {
 	p, roots := h.r.peers[o.Host], s.roots
 	h.r.mu.RUnlock()
 	if p != nil {
-		if err = h.r.configure(p, s, roots, true); err != nil {
+		if err = h.r.setGrant(p, s, roots, openGrant); err != nil {
 			h.r.closeSession(id)
 			return sessionInfo{}, err
 		}
@@ -157,6 +178,10 @@ func (h *hub) open(o openOptions) (sessionInfo, error) {
 }
 
 func (r *registry) change(host string, roots workspace.Specs) (sessionInfo, error) {
+	return r.changeRoots(host, roots, false)
+}
+
+func (r *registry) changeRoots(host string, roots workspace.Specs, force bool) (sessionInfo, error) {
 	if err := roots.Validate(); err != nil {
 		return sessionInfo{}, err
 	}
@@ -168,25 +193,88 @@ func (r *registry) change(host string, roots workspace.Specs) (sessionInfo, erro
 	if !online {
 		return sessionInfo{}, errors.New("need an active connected session")
 	}
-	if err := r.configure(p, s, roots, false); err != nil {
+	action := replaceRoots
+	if force {
+		action = forceReplaceRoots
+	}
+	if err := r.setGrant(p, s, roots, action); err != nil {
 		return sessionInfo{}, err
 	}
 	return r.show(s.info.ID)
 }
 
 var errRootRejected = errors.New("worker rejected project directories")
+var errRootBusy = errors.New("worker rejected project directories while busy or timed out; retry")
+var errSupervisor = errors.New("execution requires restarting the upgraded reverse supervisor under a reaping init (not as PID 1)")
 var errGrantSuperseded = errors.New("session authorization changed")
 
-// Serialize grant changes per transport, without holding the registry lock
-// over an RPC. A late response cannot publish a superseded session.
-func (r *registry) configure(p *peer, s *hubSession, roots workspace.Specs, initial bool) error {
+type grantAction uint8
+
+const (
+	replaceRoots grantAction = iota
+	forceReplaceRoots
+	openGrant
+)
+
+func (r *registry) resetPeer(p *peer) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return r.revokePendingLocked(p)
+}
+
+func (p *peer) reportUnconfirmed(id string) {
+	if id == "" {
+		return
+	}
+	message := "reverse command termination unconfirmed. If commands were running, check the remote processes."
+	if p.base.Route == directRoute {
+		message = sshCleanupNotice
+	}
+	log.Printf("host=%s session=%s %s", p.base.Host, id, message)
+}
+
+// Caller holds p.mu across the reset and any subsequent grant.
+func (r *registry) revokePendingLocked(p *peer) error {
+	name := p.base.Host
+	// A new session may have reserved this host before the asynchronous
+	// reset runs. Whichever request gets the peer first must revoke the
+	// closed session before attempting any replacement grant.
+	r.mu.Lock()
+	revoke := p.revokePending && r.peers[name] == p
+	p.revokePending = false
+	id := p.execSession
+	if revoke {
+		// This RPC owns the report even if detach races the response.
+		p.execSession = ""
+	}
+	r.mu.Unlock()
+	if !revoke {
+		return nil
+	}
+	_, err := prepareGrant(p, configuration{Access: accessRead, Force: true, Revoke: true})
+	if errors.Is(err, jobs.ErrStop) {
+		log.Printf("host=%s session=%s %v", name, id, jobs.ErrStop)
+		return nil
+	}
+	if err != nil {
+		p.reportUnconfirmed(id)
+	}
+	return err
+}
+
+// Serialize grant changes per transport without holding the registry lock
+// over an RPC. A late response cannot publish a superseded session.
+func (r *registry) setGrant(p *peer, s *hubSession, roots workspace.Specs, action grantAction) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := r.revokePendingLocked(p); err != nil {
+		return err
+	}
 	name := p.base.Host
 	r.mu.RLock()
 	stale := r.peers[name] != p
 	superseded := r.byHost[name] != s
-	duplicate := initial && s != nil && s.live != nil
+	duplicate := action == openGrant && s.live != nil
 	r.mu.RUnlock()
 	if stale {
 		return errors.New("connection changed")
@@ -197,7 +285,7 @@ func (r *registry) configure(p *peer, s *hubSession, roots workspace.Specs, init
 	if duplicate {
 		return nil
 	}
-	live, err := prepareGrant(p, roots)
+	live, err := prepareGrant(p, configuration{Roots: roots, Access: s.info.Access, Force: action == openGrant || action == forceReplaceRoots})
 	if err != nil {
 		return err
 	}
@@ -208,9 +296,6 @@ func (r *registry) configure(p *peer, s *hubSession, roots workspace.Specs, init
 	}
 	if r.byHost[name] != s {
 		return errGrantSuperseded
-	}
-	if s == nil {
-		return nil
 	}
 	r.publishLocked(s, roots, live)
 	return nil
@@ -228,35 +313,60 @@ func (r *registry) prepareTrial(p *peer, s *hubSession, roots workspace.Specs) (
 	if !current {
 		return nil, nil
 	}
-	return prepareGrant(p, roots)
+	return prepareGrant(p, configuration{Roots: roots, Access: s.info.Access, Force: true})
 }
 
-func prepareGrant(p *peer, roots workspace.Specs) (*link, error) {
-	grant := rand.Text()
-	out, err := control[configured](p, "configure", configuration{grant, roots})
+func prepareGrant(p *peer, req configuration) (*link, error) {
+	req.Grant = rand.Text()
+	out, err := control[configured](p, "configure", req)
 	if out.Rejected {
+		if out.StopFailed {
+			return nil, jobs.ErrStop
+		}
+		if out.NeedsSupervisor {
+			return nil, errSupervisor
+		}
+		// Only a definitive directory rejection ends automatic reconnect.
+		if out.Retryable {
+			return nil, errRootBusy
+		}
+		if len(out.Running) > 0 {
+			for _, id := range out.Running {
+				if !validTaskID(id) {
+					return nil, errRootRejected
+				}
+			}
+			return nil, fmt.Errorf("running tasks %v; cancel or use --force", out.Running)
+		}
 		return nil, errRootRejected
 	}
-	if err != nil || out.Grant != grant || !slices.Equal(out.Roots, workspace.SortedNames(roots)) {
+	if err != nil || out.Access != req.Access || out.Grant != req.Grant || !slices.Equal(out.Roots, workspace.SortedNames(req.Roots)) {
 		// A rejected directory leaves the previous grant intact. On transport
 		// ambiguity drop the peer rather than publishing an uncertain grant.
 		p.cancel()
 		return nil, errors.New("worker could not apply project authorization")
 	}
-	return &link{status: p.base.status, session: p.base.session, workspaceCalls: p.base.workspaceCalls, grant: grant}, nil
+	if out.StopFailed {
+		return nil, jobs.ErrStop
+	}
+	return &link{access: req.Access, status: p.base.status, session: p.base.session, workspaceCalls: p.base.workspaceCalls, cancelCalls: p.base.cancelCalls, grant: req.Grant}, nil
 }
 
 func (r *registry) publishLocked(s *hubSession, roots workspace.Specs, live *link) {
 	r.seq++
 	live.Generation = r.seq
-	live.workspaces = makeWorkspaces(live.Host, r.seq, workspace.SortedNames(roots))
+	live.workspaces = makeWorkspaces(live.Host, r.seq, workspace.SortedNames(roots), live.access)
 	if s.expiry != nil {
 		s.expiry.Stop()
 		s.expiry = nil
 	}
 	s.live, s.roots = live, roots
 	s.info.State, s.info.Generation, s.info.OS, s.info.Arch = "online", r.seq, live.OS, live.Arch
-	if !r.peers[live.Host].ready {
+	p := r.peers[live.Host]
+	if live.access == accessExec {
+		p.execSession = s.info.ID
+	}
+	if !p.ready {
 		s.info.State = "connecting"
 	}
 }
@@ -382,10 +492,13 @@ func (r *registry) closeSession(id string) (sessionInfo, error) {
 		delete(r.peers, info.Host)
 		p.cancel()
 	}
+	if p != nil && info.Route == reverseRoute {
+		p.revokePending = true
+	}
 	r.mu.Unlock()
 	if p != nil && info.Route == reverseRoute {
 		// Access is already revoked at the gateway. Release the old handles too.
-		go r.configure(p, nil, nil, false)
+		go r.resetPeer(p)
 	}
 	return info, nil
 }
@@ -461,12 +574,16 @@ func connectPeer(parent, request context.Context, d device, t mcp.Transport) (*p
 		return nil, reply{}, err
 	}
 	p := &peer{ctx: ctx, cancel: cancel, close: closePeer, hash: v.Hash, version: v.Version,
-		base: &link{status: status{d.Host, d.Route, 0, v.Instance, v.OS, v.Arch}, session: cs, workspaceCalls: make(chan struct{}, 4)}}
+		base: &link{status: status{d.Host, d.Route, 0, v.Instance, v.OS, v.Arch}, session: cs, workspaceCalls: make(chan struct{}, 4), cancelCalls: make(chan struct{}, 1)}}
 	return p, v, nil
 }
 
 func (r *registry) detach(p *peer) bool {
 	r.mu.Lock()
+	// A dropped connection or a device removal can precede the reset.
+	// Use the grant on this transport even if a new session already exists.
+	defer p.reportUnconfirmed(p.execSession)
+	p.execSession = ""
 	defer r.mu.Unlock()
 	name := p.base.Host
 	if r.peers[name] != p {
@@ -523,8 +640,8 @@ func (h *hub) attach(parent context.Context, d device, expected *hubSession, t m
 			if err != nil {
 				return err
 			}
-		} else if err := r.configure(p, s, roots, true); err != nil {
-			if expected != nil || !(errors.Is(err, errRootRejected) || errors.Is(err, errGrantSuperseded)) {
+		} else if err := r.setGrant(p, s, roots, openGrant); err != nil {
+			if expected != nil || !(errors.Is(err, errRootRejected) || errors.Is(err, errGrantSuperseded) || errors.Is(err, errSupervisor)) {
 				return err
 			}
 			// A session closed or replaced during restore no longer owns

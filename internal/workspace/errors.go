@@ -35,7 +35,7 @@ var (
 )
 
 func SafeError(err error) error {
-	for _, e := range []error{errPath, errMissing, ErrAccess, errType, errInput, errPattern, errCursor, ErrBusy, ErrTooLarge, errTimeout} {
+	for _, e := range []error{ErrConflict, ErrEdit, ErrLargeEdit, errPath, errMissing, ErrAccess, errType, errInput, errPattern, errCursor, ErrBusy, ErrTooLarge, errTimeout} {
 		if err.Error() == e.Error() {
 			return e
 		}

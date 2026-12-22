@@ -78,6 +78,7 @@ func openProjectFile(root *os.Root, name string, dir bool) (*os.File, error) {
 }
 
 type ReadInput struct {
+	WithHash bool `json:"with_hash,omitempty" jsonschema:"Include full file sha256 for versioned text edits (up to 16 MiB)"`
 	Location
 	StartLine int64  `json:"start_line,omitempty" jsonschema:"First line inclusive, starting at 1"`
 	EndLine   int64  `json:"end_line,omitempty" jsonschema:"Last line inclusive"`
@@ -87,6 +88,7 @@ type ReadInput struct {
 	Base64    bool   `json:"base64,omitempty" jsonschema:"Always return Base64, even for text"`
 }
 type FileChunk struct {
+	SHA256     string `json:"sha256,omitempty"`
 	Encoding   string `json:"encoding"`
 	Content    string `json:"content"`
 	Offset     int64  `json:"offset"`
@@ -96,7 +98,7 @@ type FileChunk struct {
 
 // Count newlines without buffering complete lines, including very long ones.
 // When resuming a bounded range we need the line number at the supplied offset.
-func seekStart(ctx context.Context, f *os.File, in ReadInput) (int64, int64, error) {
+func seekStart(ctx context.Context, f io.Reader, in ReadInput) (int64, int64, error) {
 	if in.StartLine <= 1 && in.EndLine == 0 {
 		return in.Offset, 1, nil
 	}
@@ -206,6 +208,27 @@ func (r *Reader) remember(key rangeKey, line int64) string {
 	return cursor
 }
 
+// Whole-file snapshots are also used to verify an edit before publication.
+// Check between bounded reads, including when the last read returns EOF.
+func readSnapshot(ctx context.Context, f io.Reader, limit int64) ([]byte, error) {
+	var data []byte
+	buf := make([]byte, 32<<10)
+	for int64(len(data)) < limit {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := f.Read(buf[:min(int64(len(buf)), limit-int64(len(data)))])
+		data = append(data, buf[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return data, ctx.Err()
+}
+
 func (r *Reader) ReadFile(ctx context.Context, root *os.Root, in ReadInput) (FileChunk, error) {
 	var out FileChunk
 	if in.StartLine < 0 || in.EndLine < 0 || in.Offset < 0 || in.Limit < 0 || in.Limit > chunkSize ||
@@ -225,10 +248,31 @@ func (r *Reader) ReadFile(ctx context.Context, root *os.Root, in ReadInput) (Fil
 		return out, err
 	}
 	defer f.Close()
+	if in.WithHash {
+		data, err := readSnapshot(ctx, f, MaxEdit+1)
+		if err != nil {
+			return out, err
+		}
+		if len(data) > MaxEdit {
+			return out, ErrLargeEdit
+		}
+		out.SHA256 = Hash(data)
+		return r.chunk(ctx, root, bytes.NewReader(data), in, name, out)
+	}
+	return r.chunk(ctx, root, f, in, name, out)
+}
+
+type fileSource interface {
+	io.Reader
+	io.ReaderAt
+}
+
+func (r *Reader) chunk(ctx context.Context, root *os.Root, f fileSource, in ReadInput, name string, out FileChunk) (FileChunk, error) {
+	var err error
 	var key rangeKey
 	start, line := in.Offset, int64(0)
-	if in.EndLine != 0 {
-		st, err := f.Stat()
+	if in.EndLine != 0 && !in.WithHash {
+		st, err := f.(*os.File).Stat()
 		if err != nil {
 			return out, err
 		}
@@ -310,7 +354,7 @@ func (r *Reader) ReadFile(ctx context.Context, root *os.Root, in ReadInput) (Fil
 	}
 	if end < len(data) {
 		out.NextOffset = start + int64(end)
-		if in.EndLine != 0 {
+		if in.EndLine != 0 && !in.WithHash {
 			key.offset = out.NextOffset
 			nextLine := firstLine + int64(bytes.Count(data[:end], []byte{'\n'}))
 			out.NextCursor = r.remember(key, nextLine)

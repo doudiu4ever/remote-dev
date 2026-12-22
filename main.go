@@ -1,4 +1,4 @@
-// remote-dev connects Linux targets and exposes authorized read-only projects.
+// remote-dev connects Linux targets and exposes authorized development projects.
 package main
 
 import (
@@ -15,17 +15,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"remote-dev/internal/workspace"
 )
 
-var usage = `remote-dev ` + version + `  Linux device manager and read-only MCP
+var usage = `remote-dev ` + version + `  Linux device manager and development MCP
   remote-dev demo | version
   remote-dev init --dir DIR [--cert-ttl 720h]
   export REMOTE_DEV_DIR=DIR
   remote-dev hub [--listen 127.0.0.1:9443 | off] [--ssh-config PATH] [--bin-dir DIR]
-  remote-dev device add --host NAME (--ssh ALIAS | --ip IP --user USER [--port N] (--identity FILE | --password)) [--root api=/srv/api]
+  remote-dev device add --host NAME [--writable | --exec] (--ssh ALIAS | --ip IP --user USER [--port N] (--identity FILE | --password)) [--root api=/srv/api]
   remote-dev device invite --host NAME [--to HOST:PORT] [--ttl 24h] [--out FILE] [--require-approval] [--root api=/srv/api]
   remote-dev device list | pending
   remote-dev device show|remove|revoke|approve|reject|rotate NAME
@@ -33,8 +31,8 @@ var usage = `remote-dev ` + version + `  Linux device manager and read-only MCP
   remote-dev device upgrade NAME [--bin-dir DIR]
   remote-dev enroll --dir DIR --invite FILE
   remote-dev reverse --dir DIR
-  remote-dev session open --host NAME [--root api=/srv/api]
-  remote-dev session roots NAME [--root api=/srv/api]
+  remote-dev session open --host NAME [--writable | --exec] [--root api=/srv/api]
+  remote-dev session roots NAME [--force] [--root api=/srv/api]
   remote-dev session list [--all]
   remote-dev session show|close ID
   remote-dev session wait ID [--timeout 15s]
@@ -42,11 +40,17 @@ var usage = `remote-dev ` + version + `  Linux device manager and read-only MCP
   remote-dev probe   -dir ./keys/hub -host edge-a
   remote-dev roots   --host NAME
   remote-dev ls      --host NAME --root ALIAS [--path DIR] [--limit N] [--cursor TOKEN]
-  remote-dev read    --host NAME --root ALIAS --path FILE [--start-line N] [--end-line N] [--offset N] [--limit BYTES] [--base64]
+  remote-dev read    --host NAME --root ALIAS --path FILE [--start-line N] [--end-line N] [--offset N] [--limit BYTES] [--base64] [--hash]
   remote-dev search  --host NAME --root ALIAS --query TEXT [--path DIR] [--regex] [--ignore-case] [--glob PATTERN] [--context N] [--limit N] [--cursor TOKEN]
+  remote-dev write|edit --host NAME --root ALIAS --path FILE [--file FILE|-] [--base-hash SHA256]
+  remote-dev patch --host NAME --root ALIAS [--file FILE|-] [--hashes JSON]
+  remote-dev receipt --host NAME --root ALIAS --op-id ID
+  remote-dev exec --host NAME --root ALIAS [--cwd DIR] [--env NAME=value] [--yield-time 10s] [--timeout 0s] -- 'command'
+  remote-dev task list --host NAME
+  remote-dev task status|logs|cancel ID [--stream stdout|stderr] [--offset N | --tail N]
   remote-dev mcp     -dir ./keys/hub
   remote-dev worker  (stdio, started via SSH)
-All MCP tools are read-only. Repeat --root to authorize multiple directories.`
+Default read-only. --exec grants full system account permissions. Repeat --root to authorize multiple directories.`
 
 func main() {
 	if socket := os.Getenv(askEnv); socket != "" {
@@ -56,7 +60,16 @@ func main() {
 		return
 	}
 	log.SetFlags(log.Ltime)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if len(os.Args) > 1 && !signal.Ignored(syscall.SIGHUP) {
+		switch os.Args[1] {
+		case "worker", "reverse", "serve":
+			// A foreground terminal hangup must release running jobs. Keep
+			// the inherited SIGHUP disposition of background nohup installs.
+			signals = append(signals, syscall.SIGHUP)
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		if ctx.Err() != nil {
@@ -64,6 +77,8 @@ func main() {
 				switch os.Args[1] {
 				case "hub", "worker", "reverse", "serve", "mcp":
 					return
+				case "write", "edit", "patch", "exec", "task":
+					log.Print(err)
 				}
 			}
 			os.Exit(1)
@@ -113,11 +128,19 @@ func run(ctx context.Context, args []string) error {
 	if op == "demo" && len(args) == 1 {
 		return demo(ctx)
 	}
+	switch op {
+	case "exec", "task", "write", "edit", "patch", "receipt":
+		return developmentCLI(ctx, op, args[1:])
+	}
 	if op == "roots" || op == "ls" || op == "read" || op == "search" {
 		return workspaceCLI(ctx, op, args[1:])
 	}
 	if op == "worker" && len(args) == 1 {
-		return worker(ctx, &mcp.StdioTransport{MaxLineLength: maxFrame}, nil)
+		// An SSH peer may disconnect during a response. Let worker return
+		// through its normal cleanup instead of exiting on a broken stdout.
+		ctx, stop := signal.NotifyContext(ctx, syscall.SIGPIPE)
+		defer stop()
+		return stdioWorker(ctx, os.Stdin, os.Stdout)
 	}
 	var dir, host, listen, config, invite, binDir string
 	var life time.Duration

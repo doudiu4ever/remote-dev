@@ -8,6 +8,7 @@ exec timeout -k 5s 90s unshare --user --map-root-user --mount --propagation priv
 cd -- "$(dirname -- "$1")"
 binary="./$(basename -- "$1")"
 mount -t tmpfs -o mode=0700 tmpfs /run
+export TMPDIR=/run
 export REMOTE_DEV_DIR=/run/keys
 trap 'echo "NAT test failed at line $LINENO" >&2; [[ ! -f /run/hub.log ]] || cat /run/hub.log >&2' ERR
 
@@ -88,18 +89,29 @@ ip netns exec hub "$binary" reverse --dir /run/other &
 wait_online "$other_id"
 other=$(probe other)
 
-sid=$(open_session edge)
+mkdir /run/edge-project
+sid=$(result session open --host edge --root api=/run/edge-project --exec | jq -er '.id | strings | select(length > 0)')
 dial=(ip netns exec edge "$binary" reverse --dir /run/edge)
 "${dial[@]}" &
 first=$!
 wait_online "$sid"
 before=$(probe edge)
+launched=$(result exec --host edge --root api --op-id mark -- 'echo once >> marker' |
+    jq -er 'select(.access == "exec" and .data.task.exit_code == 0) | .data.task.task_id | strings | select(length > 0)')
+result receipt --host edge --root api --op-id mark |
+    jq -e --arg id "$launched" '.data.op_id == "mark" and .data.task.task_id == $id' >/dev/null
 ip netns exec hub ss -4Hnt state established '( sport = :9443 and dst 192.0.2.1 )' | grep -q .
 echo 'PASS reverse mTLS through source NAT'
 
 # Drop both directions without stopping a process or sending TCP resets.
 nft 'add chain ip gateway outage { type filter hook forward priority -10; policy drop; }'
 start=$SECONDS
+if "$binary" write --host edge --root api --op-id outage --path pending <<<"test" 2>/run/write-error; then
+    echo 'Unexpected write acknowledgement during outage' >&2
+    exit 1
+fi
+grep -q 'outcome_unknown op_id=outage' /run/write-error
+echo 'PASS write during silent outage reported uncertain outcome and operation ID'
 while true; do
     state=$(result session show "$sid" | jq -er --arg id "$sid" 'select(.id == $id) | .state')
     elapsed=$((SECONDS - start))
@@ -120,11 +132,33 @@ kill -0 "$first"
 result session wait "$sid" --timeout 25s | jq -e '.state == "online"' >/dev/null
 probe edge | jq -e --argjson old "$before" \
     '.generation > $old.generation and .instance != $old.instance' >/dev/null
-echo 'PASS re-dial on the same session with a new generation'
+result read --host edge --root api --path marker |
+    jq -e '.access == "exec" and .data.content == "once\n"' >/dev/null
+result exec --host edge --root api -- 'cat marker' |
+    jq -e '.data.task.exit_code == 0 and .data.task.stdout.content == "once\n"' >/dev/null
+echo 'PASS re-dial on the same session with a new generation, preserved permission and no replay'
+grep -Fq "host=edge session=$sid reverse command termination unconfirmed" /run/hub.log
+echo 'PASS lost connection reported unconfirmed command cleanup for the original session'
 
 result session close "$sid" | jq -e --arg id "$sid" '.id == $id and .state == "closed"' >/dev/null
 kill -0 "$first"
 result device show edge | jq -e '.online and (.authorized|not)' >/dev/null
 check_remaining
 echo 'PASS close left standby peer and removed gateway access'
+
+# Exercise normal supervisor shutdown with a live process in its own group.
+sid=$(result session open --host edge --root api=/run/edge-project --exec | jq -er '.id | strings | select(length > 0)')
+wait_online "$sid"
+result exec --host edge --root api --yield-time 100ms -- 'echo $$ > pid; exec sleep 60' |
+    jq -e '.data.task.state == "running"' >/dev/null
+for attempt in {1..100}; do
+    [[ -s /run/edge-project/pid ]] && break
+    sleep 0.02
+done
+job=$(cat /run/edge-project/pid)
+[[ $job =~ ^[1-9][0-9]*$ && -e /proc/$job/exe ]]
+kill -TERM "$first"
+wait "$first"
+[[ ! -e /proc/$job ]]
+echo 'PASS supervisor shutdown reaped active command'
 LAB
