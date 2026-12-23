@@ -22,7 +22,7 @@ import (
 
 const maxFrame = 64 << 10
 
-var version = "0.6.0"
+var version = "0.7.0"
 
 const toolTimeout = 8 * time.Second
 
@@ -56,11 +56,24 @@ func (r workerInput) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type workerOutput struct {
+	borrowedWriter
+	disconnected context.CancelCauseFunc
+}
+
+func (w workerOutput) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err != nil {
+		w.disconnected(err)
+	}
+	return n, err
+}
+
 func stdioWorker(ctx context.Context, in io.ReadCloser, out io.Writer) error {
 	ctx, disconnect := context.WithCancelCause(ctx)
 	defer disconnect(nil)
 	err := worker(ctx, &mcp.IOTransport{
-		Reader: workerInput{in, disconnect}, Writer: borrowedWriter{out}, MaxLineLength: maxFrame,
+		Reader: workerInput{in, disconnect}, Writer: workerOutput{borrowedWriter{out}, disconnect}, MaxLineLength: maxFrame,
 	}, nil)
 	if errors.Is(err, context.Canceled) {
 		if errors.Is(context.Cause(ctx), io.EOF) {
@@ -116,14 +129,62 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 			return nil, reply{in.Nonce, id, runtime.GOOS, runtime.GOARCH, version, runningDigest(), remote != nil && remote.trial}, nil
 		})
 	w := newProjects(ctx, remote)
-	defer w.close()
+	defer func() {
+		// Let disconnected calls release their old roots in the background.
+		// Management and update handlers have already returned from Run.
+		if w.draining.Load() && remote != nil && remote.cleanup != nil {
+			remote.cleanup.Go(w.close)
+		} else {
+			w.close()
+		}
+	}()
 	defer cancel() // stop command groups before trying to acquire the workspace lock
 	mcp.AddTool(s, &mcp.Tool{Name: "configure", Description: "Replace the authorized projects."}, w.configure)
-	slots := make(chan struct{}, 4)
-	workerTool(s, w, slots, "read_file", new(workspace.Reader).ReadFile)
-	workerTool(s, w, slots, "list_dir", w.pages.ListDir)
-	workerTool(s, w, slots, "search_code", w.pages.Search)
-	registerWorkerDevelopment(s, w, slots)
+	workerTool(s, w, "read_file", new(workspace.Reader).ReadFile)
+	workerTool(s, w, "list_dir", w.pages.ListDir)
+	workerTool(s, w, "search_code", w.pages.Search)
+	registerWorkerDevelopment(s, w)
+	mcp.AddTool(s, &mcp.Tool{Name: "revoke_keeper", Description: "Stop a previously closed recovery scope on this device."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, prev recovery) (*mcp.CallToolResult, ack, error) {
+			err := finishKeeper(ctx, prev, "expire")
+			return nil, ack{OK: err == nil}, err
+		})
+	mcp.AddTool(s, &mcp.Tool{Name: "retire_keeper", Description: "Release inactive records of the previous build after upgrade."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, prev recovery) (*mcp.CallToolResult, ack, error) {
+			err := retireKeeper(ctx, prev)
+			return nil, ack{OK: err == nil}, err
+		})
+	mcp.AddTool(s, tool("retained_jobs", "Check running terminals and retained commands before changing build."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in retainedCheck) (*mcp.CallToolResult, retainedIDs, error) {
+			ctx, cancel := context.WithTimeout(ctx, toolTimeout*3/4)
+			defer cancel()
+			if in.Snapshot {
+				if !w.mu.TryRLock() {
+					return nil, retainedIDs{}, workspace.ErrBusy
+				}
+				defer w.mu.RUnlock()
+			} else {
+				if !tryExclusive(ctx, &w.mu) {
+					return nil, retainedIDs{}, workspace.ErrBusy
+				}
+				defer w.mu.Unlock()
+			}
+			if w.dev == nil || w.grant != in.Grant || w.dev.access != accessExec {
+				return nil, retainedIDs{}, workspace.ErrAccess
+			}
+			if in.Snapshot {
+				ids, err := w.dev.keep.running(ctx, false)
+				return nil, retainedIDs{IDs: append([]string{}, ids...)}, err
+			}
+			// A timed-out MCP call may still arrive after this check. Fence
+			// its generation while holding the same lock used by develop.
+			w.dev.minStart.Store(max(w.dev.minStart.Load(), in.Generation))
+			if !w.dev.keep.active() {
+				return nil, retainedIDs{IDs: []string{}}, nil
+			}
+			v, e := w.dev.keep.call(ctx, keeperRequest{Control: "running", MinStart: w.dev.minStart.Load()})
+			return nil, retainedIDs{IDs: append([]string{}, v.Running...)}, e
+		})
 	if remote != nil {
 		remote.register(s)
 	}
@@ -147,11 +208,12 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 }
 
 type configuration struct {
-	Revoke bool            `json:"revoke,omitempty"`
-	Access string          `json:"access,omitempty"`
-	Force  bool            `json:"force,omitempty"`
-	Grant  string          `json:"grant"`
-	Roots  workspace.Specs `json:"roots,omitempty"`
+	Recovery *recovery       `json:"recovery,omitempty"`
+	Revoke   bool            `json:"revoke,omitempty"`
+	Access   string          `json:"access,omitempty"`
+	Force    bool            `json:"force,omitempty"`
+	Grant    string          `json:"grant"`
+	Roots    workspace.Specs `json:"roots,omitempty"`
 }
 
 type configured struct {
@@ -165,7 +227,18 @@ type configured struct {
 	Retryable       bool     `json:"retryable,omitempty"`
 }
 
+type projectSlots struct {
+	regular, cancellation chan struct{}
+}
+
+func newProjectSlots() projectSlots {
+	return projectSlots{make(chan struct{}, 4), make(chan struct{}, 1)}
+}
+
 type projects struct {
+	slots           projectSlots
+	reverse         bool
+	draining        atomic.Bool
 	lifetime        context.Context
 	validating      *atomic.Bool
 	closed          bool
@@ -180,8 +253,13 @@ type projects struct {
 func newProjects(ctx context.Context, remote *workerRuntime) *projects {
 	w := &projects{lifetime: ctx, pages: workspace.NewPageStore()}
 	if remote != nil {
+		w.reverse = true
+		w.slots = remote.slots
 		w.needsSupervisor = remote.needsSupervisor
 		w.validating = remote.validating
+	}
+	if w.slots.regular == nil {
+		w.slots = newProjectSlots()
 	}
 	if w.validating == nil {
 		w.validating = new(atomic.Bool)
@@ -193,6 +271,9 @@ func (w *projects) close() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
+	if w.dev != nil {
+		w.dev.keep.detach()
+	}
 	if err := w.revokeLocked(); err != nil {
 		log.Print(err)
 	}
@@ -214,53 +295,70 @@ func (w *projects) revokeLocked() error {
 // waiting for readers, then drain it even if the caller stopped waiting.
 func (w *projects) revoke(grant string) configured {
 	w.mu.RLock()
+	var keeperErr error
 	if w.dev != nil {
 		w.dev.cancel()
+		keeperErr = w.dev.keep.revoke()
 	}
 	w.mu.RUnlock()
-	w.mu.Lock()
+	// A disconnected project call can hold its read lock until a syscall
+	// returns. Let Run finish and leave the old roots to projects.close.
+	// Only loss of the transport ends this wait, not a cancelled RPC.
+	if !tryExclusive(w.lifetime, &w.mu) {
+		return configured{Rejected: true, StopFailed: true, Roots: []string{}}
+	}
 	defer w.mu.Unlock()
 	if w.closed {
 		return configured{Rejected: true, Retryable: true, Roots: []string{}}
 	}
 	err := w.revokeLocked()
 	w.pages.Reset()
-	return configured{Grant: grant, Roots: []string{}, Access: accessRead, StopFailed: err != nil}
+	return configured{Grant: grant, Roots: []string{}, Access: accessRead, StopFailed: err != nil || keeperErr != nil}
 }
 
 // Directory lookup can block in the kernel. Leave time for a definite
 // rejection before the Hub drops a connection with an ambiguous grant.
 // Only the caller can publish handles. A late lookup closes its own result.
-func (w *projects) validateRoots(ctx context.Context, specs workspace.Specs) (roots workspace.Directories, retryable bool) {
+func (w *projects) validateRoots(ctx context.Context, specs workspace.Specs, identify bool) (roots workspace.Directories, identity string, retryable bool) {
 	if len(specs) == 0 {
-		return workspace.Directories{}, false
+		return workspace.Directories{}, digest(nil), false
 	}
 	if !w.validating.CompareAndSwap(false, true) {
-		return nil, true
+		return nil, "", true
 	}
 	type result struct {
-		roots workspace.Directories
-		err   error
+		roots    workspace.Directories
+		identity string
+		err      error
 	}
 	ready := make(chan result)
 	go func() {
 		roots, err := workspace.OpenRoots(specs)
+		var id string
+		if err == nil && identify {
+			id, err = rootIdentity(roots)
+			if err != nil {
+				roots.Close()
+				roots = nil
+				err = workspace.ErrBusy
+			}
+		}
 		w.validating.Store(false)
 		select {
-		case ready <- result{roots, err}:
+		case ready <- result{roots, id, err}:
 		case <-ctx.Done():
 			roots.Close()
 		}
 	}()
 	select {
 	case <-ctx.Done():
-		return nil, true
+		return nil, "", true
 	case out := <-ready:
 		if ctx.Err() != nil {
 			out.roots.Close()
-			return nil, true
+			return nil, "", true
 		}
-		return out.roots, errors.Is(out.err, context.DeadlineExceeded)
+		return out.roots, out.identity, errors.Is(out.err, context.DeadlineExceeded) || errors.Is(out.err, workspace.ErrBusy)
 	}
 }
 
@@ -285,11 +383,28 @@ func (w *projects) configure(ctx context.Context, _ *mcp.CallToolRequest, in con
 
 // Only ordinary replacements are blocked by a running task. Caller holds
 // at least the workspace read lock.
-func (w *projects) blockers() []string {
+func (w *projects) blockers(ctx context.Context, final bool) ([]string, error) {
 	if w.dev == nil {
-		return nil
+		return nil, nil
 	}
-	return w.dev.tasks.Running()
+	kept, err := w.dev.keep.running(ctx, final)
+	return append(w.dev.tasks.Running(), kept...), err
+}
+
+// Do not queue writers behind a stalled reader. Cancellation and revoke
+// must still be able to take the read lock.
+func tryExclusive(ctx context.Context, mu *sync.RWMutex) bool {
+	for ctx.Err() == nil {
+		if mu.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return false
 }
 
 func (w *projects) replace(ctx context.Context, in configuration) configured {
@@ -299,13 +414,15 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 	// Reject a known conflict before opening a potentially slow directory.
 	if !in.Force {
 		w.mu.RLock()
-		rejection.Running = w.blockers()
+		var err error
+		rejection.Running, err = w.blockers(ctx, false)
+		rejection.Retryable = err != nil
 		w.mu.RUnlock()
-		if len(rejection.Running) != 0 {
+		if rejection.Retryable || len(rejection.Running) != 0 {
 			return rejection
 		}
 	}
-	roots, retryable := w.validateRoots(ctx, in.Roots)
+	roots, identity, retryable := w.validateRoots(ctx, in.Roots, in.Recovery != nil)
 	if roots == nil {
 		rejection.Retryable = retryable
 		return rejection
@@ -315,9 +432,11 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 	defer func() { roots.Close() }()
 	for !w.mu.TryLock() {
 		if !in.Force && w.mu.TryRLock() {
-			rejection.Running = w.blockers()
+			var err error
+			rejection.Running, err = w.blockers(ctx, false)
+			rejection.Retryable = err != nil
 			w.mu.RUnlock()
-			if len(rejection.Running) != 0 {
+			if rejection.Retryable || len(rejection.Running) != 0 {
 				return rejection
 			}
 		}
@@ -333,15 +452,40 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 		rejection.Retryable = true
 		return rejection
 	}
+	// A lost first bind reply leaves an idle keeper without a local
+	// owner. Recover that same binding before checking and stopping the
+	// old grant. Never start a keeper just to replace a project.
+	if w.dev != nil && w.dev.keep.Key != "" && !w.dev.keep.active() {
+		if err := w.dev.keep.attach(ctx, false); err != nil {
+			rejection.Retryable = true
+			return rejection
+		}
+	}
 	// A command may have started during validation or lock acquisition.
 	if !in.Force {
-		if ids := w.blockers(); len(ids) != 0 {
+		if ids, err := w.blockers(ctx, true); len(ids) != 0 || err != nil {
+			rejection.Retryable = err != nil
 			rejection.Running = ids
 			return rejection
 		}
 	}
+	next := newDevelopment(w.lifetime, in.Access)
+	if in.Recovery != nil {
+		if in.Access != accessExec || !in.Recovery.valid() {
+			next.cancel()
+			return rejection
+		}
+		if err := next.keep.connect(ctx, *in.Recovery, roots, identity, w.lifetime); err != nil {
+			next.keep.detach()
+			next.cancel()
+			rejection.Retryable = !errors.Is(err, errRootRejected)
+			return rejection
+		}
+	}
 	if w.dev != nil {
-		if err := w.dev.tasks.CloseContext(ctx); err != nil {
+		if err := w.dev.stop(ctx); err != nil {
+			next.keep.detach()
+			next.cancel()
 			rejection.StopFailed = true
 			return rejection
 		}
@@ -350,7 +494,7 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 	w.pages.Reset()
 	w.roots.Close()
 	w.roots, w.grant, roots = roots, in.Grant, nil
-	w.dev = newDevelopment(w.lifetime, in.Access)
+	w.dev = next
 	return configured{Grant: in.Grant, Roots: workspace.SortedNames(w.roots), Access: in.Access}
 }
 
@@ -455,8 +599,12 @@ func allHosts(ctx context.Context, c *mcp.ClientSession) (inventory, error) {
 }
 
 type link struct {
-	access string
-	grant  string
+	recovery        *recovery
+	upgrading       atomic.Bool
+	starts          atomic.Int32
+	startGeneration atomic.Uint64
+	access          string
+	grant           string
 	status
 	session        *mcp.ClientSession
 	workspaces     map[string]handleInfo

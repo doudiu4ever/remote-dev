@@ -104,7 +104,7 @@ func projectSchema[I any](name string) *jsonschema.Schema {
 		panic(err)
 	}
 	params := schema
-	if nested := schema.Properties["input"]; nested != nil {
+	if nested := schema.Properties["input"]; nested != nil && nested.Type == "object" {
 		params = nested
 	}
 	if host := params.Properties["host"]; host != nil {
@@ -194,25 +194,61 @@ func forwardTool[I interface{ Where() workspace.Location }, O any](s *mcp.Server
 		})
 }
 
-func workerTool[I any, O any](s *mcp.Server, w *projects, slots chan struct{}, name string, fn func(context.Context, *os.Root, I) (O, error)) {
+// A filesystem syscall can outlive its request context. Keep its grant
+// locked and slot occupied until it returns, but on transport loss let
+// the reverse MCP server finish draining so the Worker can redial.
+func projectCall[I, O any](ctx context.Context, w *projects, slots chan struct{}, in workerRequest[I], fn func(context.Context, *os.Root, I) (O, error)) (O, error) {
+	var zero O
+	w.mu.RLock()
+	root := w.roots[in.Root]
+	if root == nil || in.Grant != w.grant || w.lifetime.Err() != nil {
+		w.mu.RUnlock()
+		return zero, workspace.ErrAccess
+	}
+	select {
+	case slots <- struct{}{}:
+	default:
+		w.mu.RUnlock()
+		return zero, workspace.ErrBusy
+	}
+	ctx, cancel := context.WithTimeout(ctx, toolTimeout*3/4)
+	defer cancel()
+	stop := context.AfterFunc(w.dev.tasks.Lifetime, cancel)
+	defer stop()
+	run := func() (O, error) {
+		defer w.mu.RUnlock()
+		defer func() { <-slots }()
+		if ctx.Err() != nil || w.dev.tasks.Lifetime.Err() != nil {
+			return zero, workspace.ErrAccess
+		}
+		return fn(ctx, root, in.Input)
+	}
+	if !w.reverse {
+		return run()
+	}
+	type response struct {
+		value O
+		err   error
+	}
+	done := make(chan response, 1)
+	go func() {
+		out, err := run()
+		done <- response{out, err}
+	}()
+	select {
+	case out := <-done:
+		return out.value, out.err
+	case <-w.lifetime.Done():
+		w.draining.Store(true)
+		return zero, workspace.ErrAccess
+	}
+}
+
+func workerTool[I any, O any](s *mcp.Server, w *projects, name string, fn func(context.Context, *os.Root, I) (O, error)) {
 	mcp.AddTool(s, projectTool[workerRequest[I]](name, "Read an authorized project."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in workerRequest[I]) (*mcp.CallToolResult, O, error) {
 			var zero O
-			w.mu.RLock()
-			defer w.mu.RUnlock()
-			root := w.roots[in.Root]
-			if root == nil || in.Grant != w.grant {
-				return nil, zero, workspace.ErrAccess
-			}
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			default:
-				return nil, zero, workspace.ErrBusy
-			}
-			ctx, cancel := context.WithTimeout(ctx, toolTimeout*3/4)
-			defer cancel()
-			out, err := fn(ctx, root, in.Input)
+			out, err := projectCall(ctx, w, w.slots.regular, in, fn)
 			if err != nil {
 				return nil, zero, workspace.SafeError(err)
 			}

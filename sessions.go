@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,12 +31,14 @@ const (
 )
 
 type openOptions struct {
-	Access string          `json:"access,omitempty"`
-	Host   string          `json:"host"`
-	Roots  workspace.Specs `json:"roots,omitempty"`
+	Offline time.Duration   `json:"offline,omitempty"`
+	Access  string          `json:"access,omitempty"`
+	Host    string          `json:"host"`
+	Roots   workspace.Specs `json:"roots,omitempty"`
 }
 
 type sessionInfo struct {
+	Offline    string     `json:"offline,omitempty"`
 	Access     string     `json:"access"`
 	ID         string     `json:"id"`
 	Host       string     `json:"host"`
@@ -49,11 +52,13 @@ type sessionInfo struct {
 }
 
 type hubSession struct {
-	info  sessionInfo
-	ctx   context.Context
-	stop  context.CancelFunc
-	live  *link
-	roots workspace.Specs
+	recovery atomic.Pointer[recovery]
+	epoch    atomic.Uint64
+	info     sessionInfo
+	ctx      context.Context
+	stop     context.CancelFunc
+	live     *link
+	roots    workspace.Specs
 	// Copy only under the registry lock, for session-bound SSH commands.
 	password []byte
 	expiry   *time.Timer
@@ -69,21 +74,30 @@ type peer struct {
 	base          *link
 	ready         bool
 	revokePending bool   // protected by registry.mu, consumed under peer.mu
+	revoking      bool   // revokePendingLocked owns an in-flight RPC under peer.mu
 	execSession   string // published execution grant awaiting cleanup, protected by registry.mu
 	syncFailed    bool
 	hash          string
 	version       string
 }
 
+type closedScope struct {
+	id    string
+	lease *recovery
+}
+
 type registry struct {
-	mu      sync.RWMutex
-	seq     uint64
-	dir     string
-	devices map[string]device
-	peers   map[string]*peer
-	trials  map[string]build
-	byHost  map[string]*hubSession
-	history []sessionInfo
+	closedScopes map[string]closedScope // device ID, memory only
+	retiring     sync.WaitGroup
+	stopping     bool
+	mu           sync.RWMutex
+	seq          uint64
+	dir          string
+	devices      map[string]device
+	peers        map[string]*peer
+	trials       map[string]build
+	byHost       map[string]*hubSession
+	history      []sessionInfo
 }
 
 func newRegistry(dir string) *registry {
@@ -108,15 +122,18 @@ func (r *registry) peer(name string) *peer {
 }
 
 func (h *hub) reserve(d device, roots workspace.Specs) (*hubSession, error) {
-	return h.reserveAccess(d, roots, accessRead)
+	return h.reserveAccess(d, roots, accessRead, 0)
 }
 
-func (h *hub) reserveAccess(d device, roots workspace.Specs, access string) (*hubSession, error) {
+func (h *hub) reserveAccess(d device, roots workspace.Specs, access string, offline time.Duration) (*hubSession, error) {
 	if access == "" {
 		access = accessRead
 	}
 	if access != accessRead && access != accessWrite && access != accessExec {
 		return nil, errors.New("invalid session access")
+	}
+	if offline != 0 && (access != accessExec || offline < time.Second) {
+		return nil, errors.New("offline retention needs --exec and at least 1s")
 	}
 	if roots == nil {
 		roots = d.Roots
@@ -139,7 +156,7 @@ func (h *hub) reserveAccess(d device, roots workspace.Specs, access string) (*hu
 			return nil, errUntrusted
 		}
 	}
-	if h.ctx.Err() != nil {
+	if r.stopping || h.ctx.Err() != nil {
 		return nil, errors.New("hub is stopping")
 	}
 	if r.byHost[d.Host] != nil {
@@ -147,6 +164,13 @@ func (h *hub) reserveAccess(d device, roots workspace.Specs, access string) (*hu
 	}
 	ctx, stop := context.WithCancel(h.ctx)
 	s := &hubSession{ctx: ctx, stop: stop, roots: roots, info: sessionInfo{Access: access, ID: rand.Text(), Opened: time.Now(), Host: d.Host, Route: d.Route, State: "waiting"}}
+	if access == accessExec {
+		if offline == 0 {
+			offline = 30 * time.Minute
+		}
+		s.info.Offline = offline.String()
+		s.recovery.Store(&recovery{Host: d.Host, Key: rand.Text(), Offline: offline})
+	}
 	if d.Route == directRoute {
 		s.info.State = "connecting"
 	}
@@ -160,7 +184,7 @@ func (h *hub) open(o openOptions) (sessionInfo, error) {
 	if d.Route != reverseRoute || h.ingress == nil {
 		return sessionInfo{}, errors.New("reverse device unavailable")
 	}
-	s, err := h.reserveAccess(d, o.Roots, o.Access)
+	s, err := h.reserveAccess(d, o.Roots, o.Access, o.Offline)
 	if err != nil {
 		return sessionInfo{}, err
 	}
@@ -233,6 +257,33 @@ func (p *peer) reportUnconfirmed(id string) {
 	log.Printf("host=%s session=%s %s", p.base.Host, id, message)
 }
 
+func (r *registry) confirmClosed(deviceID, id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id != "" && r.closedScopes[deviceID].id == id {
+		delete(r.closedScopes, deviceID)
+	}
+}
+
+// Run on the authenticated device, before publishing any new grant. A
+// closed scope has a unique key and can only be stopped, never rebound.
+func (r *registry) deliverClosed(p *peer, deviceID string) error {
+	r.mu.RLock()
+	scope, ok := r.closedScopes[deviceID]
+	r.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	out, err := control[ack](p, "revoke_keeper", scope.lease)
+	if err != nil || !out.OK {
+		p.reportUnconfirmed(scope.id)
+		p.cancel()
+		return errors.New("could not confirm previous keeper revocation")
+	}
+	r.confirmClosed(deviceID, scope.id)
+	return nil
+}
+
 // Caller holds p.mu across the reset and any subsequent grant.
 func (r *registry) revokePendingLocked(p *peer) error {
 	name := p.base.Host
@@ -240,16 +291,27 @@ func (r *registry) revokePendingLocked(p *peer) error {
 	// reset runs. Whichever request gets the peer first must revoke the
 	// closed session before attempting any replacement grant.
 	r.mu.Lock()
-	revoke := p.revokePending && r.peers[name] == p
+	if r.peers[name] != p {
+		r.mu.Unlock()
+		return nil
+	}
+	deviceID := r.devices[name].ID
+	revoke := p.revokePending
 	p.revokePending = false
 	id := p.execSession
 	if revoke {
 		// This RPC owns the report even if detach races the response.
+		p.revoking = true
+		defer func() {
+			r.mu.Lock()
+			p.revoking = false
+			r.mu.Unlock()
+		}()
 		p.execSession = ""
 	}
 	r.mu.Unlock()
 	if !revoke {
-		return nil
+		return r.deliverClosed(p, deviceID)
 	}
 	_, err := prepareGrant(p, configuration{Access: accessRead, Force: true, Revoke: true})
 	if errors.Is(err, jobs.ErrStop) {
@@ -258,8 +320,10 @@ func (r *registry) revokePendingLocked(p *peer) error {
 	}
 	if err != nil {
 		p.reportUnconfirmed(id)
+		return err
 	}
-	return err
+	r.confirmClosed(deviceID, id)
+	return r.deliverClosed(p, deviceID)
 }
 
 // Serialize grant changes per transport without holding the registry lock
@@ -285,7 +349,7 @@ func (r *registry) setGrant(p *peer, s *hubSession, roots workspace.Specs, actio
 	if duplicate {
 		return nil
 	}
-	live, err := prepareGrant(p, configuration{Roots: roots, Access: s.info.Access, Force: action == openGrant || action == forceReplaceRoots})
+	live, err := prepareGrant(p, configuration{Recovery: s.nextRecovery(action != openGrant, p.hash), Roots: roots, Access: s.info.Access, Force: action == openGrant || action == forceReplaceRoots})
 	if err != nil {
 		return err
 	}
@@ -313,7 +377,7 @@ func (r *registry) prepareTrial(p *peer, s *hubSession, roots workspace.Specs) (
 	if !current {
 		return nil, nil
 	}
-	return prepareGrant(p, configuration{Roots: roots, Access: s.info.Access, Force: true})
+	return prepareGrant(p, configuration{Recovery: s.nextRecovery(true, p.hash), Roots: roots, Access: s.info.Access, Force: true})
 }
 
 func prepareGrant(p *peer, req configuration) (*link, error) {
@@ -326,17 +390,20 @@ func prepareGrant(p *peer, req configuration) (*link, error) {
 		if out.NeedsSupervisor {
 			return nil, errSupervisor
 		}
-		// Only a definitive directory rejection ends automatic reconnect.
-		if out.Retryable {
-			return nil, errRootBusy
-		}
 		if len(out.Running) > 0 {
 			for _, id := range out.Running {
 				if !validTaskID(id) {
 					return nil, errRootRejected
 				}
 			}
+			if out.Retryable {
+				return nil, fmt.Errorf("%w; known running tasks %v", errRootBusy, out.Running)
+			}
 			return nil, fmt.Errorf("running tasks %v; cancel or use --force", out.Running)
+		}
+		// Only a definitive directory rejection ends automatic reconnect.
+		if out.Retryable {
+			return nil, errRootBusy
 		}
 		return nil, errRootRejected
 	}
@@ -349,12 +416,24 @@ func prepareGrant(p *peer, req configuration) (*link, error) {
 	if out.StopFailed {
 		return nil, jobs.ErrStop
 	}
-	return &link{access: req.Access, status: p.base.status, session: p.base.session, workspaceCalls: p.base.workspaceCalls, cancelCalls: p.base.cancelCalls, grant: req.Grant}, nil
+	return &link{recovery: req.Recovery, access: req.Access, status: p.base.status, session: p.base.session, workspaceCalls: p.base.workspaceCalls, cancelCalls: p.base.cancelCalls, grant: req.Grant}, nil
 }
 
 func (r *registry) publishLocked(s *hubSession, roots workspace.Specs, live *link) {
 	r.seq++
 	live.Generation = r.seq
+	prev := s.recovery.Swap(live.recovery)
+	if prev != nil && prev.Epoch != 0 && live.recovery != nil && prev.buildHash != live.recovery.buildHash {
+		// Both SSH handoff and reverse trial publish after commit. An
+		// unsuccessful candidate must leave the previous records intact.
+		p := r.peers[live.Host]
+		r.retiring.Go(func() {
+			out, err := invoke[ack](p.ctx, p.base.session, "retire_keeper", prev)
+			if err != nil || !out.OK {
+				log.Printf("host=%s previous keeper cleanup unconfirmed, offline limit applies", live.Host)
+			}
+		})
+	}
 	live.workspaces = makeWorkspaces(live.Host, r.seq, workspace.SortedNames(roots), live.access)
 	if s.expiry != nil {
 		s.expiry.Stop()
@@ -405,6 +484,15 @@ func (r *registry) finishLocked(s *hubSession, state string) sessionInfo {
 		s.expiry.Stop()
 		s.expiry = nil
 	}
+	// At most one published scope per device can await delivery because
+	// the next authenticated grant must first confirm the previous one.
+	d := r.devices[s.info.Host]
+	if lease := s.recovery.Load(); !r.stopping && d.active() && lease != nil && lease.Epoch != 0 {
+		if r.closedScopes == nil {
+			r.closedScopes = make(map[string]closedScope)
+		}
+		r.closedScopes[d.ID] = closedScope{s.info.ID, lease}
+	}
 	delete(r.byHost, s.info.Host)
 	now := time.Now()
 	s.info.Ended = &now
@@ -420,15 +508,56 @@ func (r *registry) finishLocked(s *hubSession, state string) sessionInfo {
 	return s.info
 }
 
+// Remove access first, then use the still authenticated transport to revoke
+// the remote grant before terminating SSH. If unreachable, the keeper's
+// offline deadline bounds the remaining lifetime.
+func (r *registry) retireLocked(name string) {
+	p := r.peers[name]
+	if p == nil {
+		return
+	}
+	delete(r.peers, name)
+	deviceID := r.devices[name].ID
+	id := p.execSession
+	if (id == "" && !p.revoking) || p.ctx.Err() != nil {
+		p.cancel()
+		return
+	}
+	p.execSession = ""
+	var stop context.CancelFunc
+	if s := r.byHost[name]; s != nil && s.info.ID == id && s.info.Route == directRoute {
+		stop = s.stop
+		s.stop = func() {}
+	}
+	r.retiring.Go(func() {
+		defer p.cancel()
+		if stop != nil {
+			defer stop()
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if id == "" {
+			return // The previous revocation finished before we acquired p.mu.
+		}
+		if _, err := prepareGrant(p, configuration{Revoke: true, Force: true, Access: accessRead}); err != nil {
+			p.reportUnconfirmed(id)
+		} else {
+			r.confirmClosed(deviceID, id)
+		}
+	})
+}
+
 func (r *registry) shutdown() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.stopping = true
+	for name := range r.peers {
+		r.retireLocked(name)
+	}
 	for _, s := range r.byHost {
 		r.finishLocked(s, "closed")
 	}
-	for _, p := range r.peers {
-		p.cancel()
-	}
+	r.mu.Unlock()
+	r.retiring.Wait()
 }
 
 // A canceled peer can still be in the registry until detach runs. Report
@@ -487,11 +616,10 @@ func (r *registry) closeSession(id string) (sessionInfo, error) {
 		return info, err
 	}
 	p := r.peers[info.Host]
-	info = r.finishLocked(s, "closed")
 	if p != nil && info.Route == directRoute {
-		delete(r.peers, info.Host)
-		p.cancel()
+		r.retireLocked(info.Host)
 	}
+	info = r.finishLocked(s, "closed")
 	if p != nil && info.Route == reverseRoute {
 		p.revokePending = true
 	}
@@ -614,7 +742,7 @@ func (h *hub) attach(parent context.Context, d device, expected *hubSession, t m
 	s := r.byHost[name]
 	current := r.devices[name]
 	got := build{v.Hash, v.Version}
-	if r.peers[name] != nil || p.ctx.Err() != nil || expected != nil && s != expected ||
+	if r.stopping || r.peers[name] != nil || p.ctx.Err() != nil || expected != nil && s != expected ||
 		expected == nil && (!current.accepts(d.Pin) || v.Trial && r.trials[name] != got) {
 		r.mu.Unlock()
 		return errors.New("duplicate or unauthorized connection or unexpected build")
@@ -631,6 +759,9 @@ func (h *hub) attach(parent context.Context, d device, expected *hubSession, t m
 		release()
 	}
 	defer r.detach(p)
+	if err = r.resetPeer(p); err != nil {
+		return err
+	}
 	var candidate *link
 	if s != nil {
 		if v.Trial {
@@ -651,6 +782,11 @@ func (h *hub) attach(parent context.Context, d device, expected *hubSession, t m
 				r.finishLocked(s, "failed")
 			}
 			r.mu.Unlock()
+			// Restoration itself may have closed an execution scope.
+			// Deliver that revocation before leaving this peer in standby.
+			if err := r.resetPeer(p); err != nil {
+				return err
+			}
 		}
 	}
 	var confirmed readiness

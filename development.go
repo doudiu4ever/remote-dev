@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -24,12 +26,17 @@ import (
 
 // State is owned by the granted Worker, not the requesting MCP transport.
 type development struct {
-	access   string
-	cancel   context.CancelFunc
-	tasks    jobs.Manager
-	edits    chan struct{}
-	uploads  map[string]*transfer
-	receipts []receipt
+	minStart  atomic.Uint64 // reset when a new keeper owner supersedes in-flight calls
+	keep      keeperClient
+	terminals *jobs.Terminals
+	access    string
+	cancel    context.CancelFunc
+	tasks     jobs.Manager
+	edits     chan struct{}
+	uploads   map[string]*transfer
+	ops       sync.Mutex // pending IDs, completed receipts and upload map changes
+	receipts  []receipt
+	pending   map[string]bool
 }
 
 func newDevelopment(parent context.Context, access string) *development {
@@ -40,12 +47,23 @@ func newDevelopment(parent context.Context, access string) *development {
 	}
 }
 
-// Revocation is irreversible. Stop failures are reported, but no task
-// record, receipt or upload may be inherited by the next grant.
+// A rejected root switch must leave both sets of logs readable.
+func (d *development) stop(ctx context.Context) error {
+	if err := d.tasks.StopContext(ctx); err != nil {
+		return err
+	}
+	if err := d.keep.stop(ctx); err != nil {
+		return err
+	}
+	d.tasks.DiscardLogs()
+	return nil
+}
+
+// A permanent revocation releases records even on failure.
 func (d *development) revoke() error {
 	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout*3/4)
 	defer cancel()
-	err := d.tasks.CloseContext(ctx)
+	err := d.stop(ctx)
 	if err != nil {
 		d.tasks.DiscardLogs()
 	}
@@ -55,6 +73,7 @@ func (d *development) revoke() error {
 
 // Only release once a replacement has succeeded or the grant was revoked.
 func (d *development) release() {
+	d.keep.closeOwner(true)
 	d.cancel()
 	d.edits <- struct{}{}
 	defer func() { <-d.edits }()
@@ -93,22 +112,41 @@ type editPart struct {
 	Data   string `json:"data"`
 }
 type devCall struct {
-	Tool      string              `json:"tool"`
-	Workspace string              `json:"workspace"`
-	ID        string              `json:"op_id,omitempty"`
-	Mutation  *workspace.Mutation `json:"mutation,omitempty"`
-	Command   *jobs.Command       `json:"command,omitempty"`
-	Part      *editPart           `json:"part,omitempty"`
-	Query     *jobs.Query         `json:"query,omitempty"`
+	StartGeneration uint64                `json:"start_generation,omitempty"`
+	Terminal        *jobs.TerminalRequest `json:"terminal,omitempty"`
+	Tool            string                `json:"tool"`
+	Workspace       string                `json:"workspace"`
+	ID              string                `json:"op_id,omitempty"`
+	Mutation        *workspace.Mutation   `json:"mutation,omitempty"`
+	Command         *jobs.Command         `json:"command,omitempty"`
+	Part            *editPart             `json:"part,omitempty"`
+	Query           *jobs.Query           `json:"query,omitempty"`
+}
+
+func (c devCall) retainedStart() bool {
+	return c.Tool == "exec_command" && c.Command != nil && c.Command.Keep ||
+		c.Tool == "terminal" && c.Terminal != nil && c.Terminal.Action == "open"
+}
+
+func (c devCall) cancellation() bool {
+	return c.Tool == "cancel_task" || c.Tool == "terminal" && c.Terminal != nil && c.Terminal.Action == "close"
+}
+
+func (c devCall) receiptHash() string {
+	c.StartGeneration = 0 // transport metadata, not part of the original operation
+	input, _ := json.Marshal(c)
+	return digest(input)
 }
 
 type devResult struct {
-	ID    string                    `json:"op_id,omitempty"`
-	Error string                    `json:"error,omitempty"`
-	Next  int                       `json:"next_offset,omitempty"`
-	Edit  *workspace.MutationResult `json:"edit,omitempty"`
-	Task  *jobs.Output              `json:"task,omitempty"`
-	Tasks *[]jobs.Status            `json:"tasks,omitempty"`
+	Terminal  *jobs.TerminalReply       `json:"terminal,omitempty"`
+	Terminals *[]jobs.TerminalStatus    `json:"terminals,omitempty"`
+	ID        string                    `json:"op_id,omitempty"`
+	Error     string                    `json:"error,omitempty"`
+	Next      int                       `json:"next_offset,omitempty"`
+	Edit      *workspace.MutationResult `json:"edit,omitempty"`
+	Task      *jobs.Output              `json:"task,omitempty"`
+	Tasks     *[]jobs.Status            `json:"tasks,omitempty"`
 }
 
 type receipt struct {
@@ -251,6 +289,13 @@ func (p editPart) bytes() ([]byte, error) {
 	return data, nil
 }
 
+// Callers hold edits. Only map membership is shared with terminal preflight.
+func (d *development) unregisterUpload(key string) {
+	d.ops.Lock()
+	defer d.ops.Unlock()
+	delete(d.uploads, key)
+}
+
 func (d *development) accept(key string, p editPart) (*workspace.Mutation, int, error) {
 	data, e := p.bytes()
 	if e != nil {
@@ -273,16 +318,18 @@ func (d *development) accept(key string, p editPart) (*workspace.Mutation, int, 
 			return nil, 0, e
 		}
 		u = &transfer{tool: p.Tool, hash: p.Hash, size: p.Size, f: f}
+		d.ops.Lock()
 		if d.uploads == nil {
 			d.uploads = make(map[string]*transfer)
 		}
 		d.uploads[key] = u
+		d.ops.Unlock()
 	}
 	if u.tool != p.Tool || u.hash != p.Hash || u.size != p.Size || u.offset != p.Offset {
 		return nil, 0, workspace.ErrConflict
 	}
 	if _, e = u.f.Write(data); e != nil {
-		delete(d.uploads, key)
+		d.unregisterUpload(key)
 		u.close()
 		return nil, 0, e
 	}
@@ -297,13 +344,13 @@ func (d *development) accept(key string, p editPart) (*workspace.Mutation, int, 
 			d.edits <- struct{}{}
 			defer func() { <-d.edits }()
 			if d.uploads[key] == u && u.offset == offset {
-				delete(d.uploads, key)
+				d.unregisterUpload(key)
 				u.close()
 			}
 		})
 		return nil, u.offset, nil
 	}
-	delete(d.uploads, key)
+	d.unregisterUpload(key)
 	defer u.close()
 	b := make([]byte, u.size)
 	if _, e = u.f.ReadAt(b, 0); e != nil || workspace.Hash(b) != u.hash {
@@ -327,7 +374,7 @@ func allowed(access, op string) bool {
 	switch op {
 	case "write_file", "edit_file", "apply_patch", "upload_edit", "operation_status":
 		return access == accessWrite || access == accessExec
-	case "exec_command", "list_tasks", "task_status", "task_logs", "cancel_task":
+	case "terminal", "exec_command", "list_tasks", "task_status", "task_logs", "cancel_task":
 		return access == accessExec
 	}
 	return false
@@ -338,12 +385,47 @@ func (d *development) dispatch(ctx context.Context, root *os.Root, alias string,
 	if !allowed(d.access, c.Tool) {
 		return out, workspace.ErrAccess
 	}
+	if c.retainedStart() && c.StartGeneration < d.minStart.Load() {
+		return out, workspace.ErrBusy
+	}
 	switch c.Tool {
+	case "terminal":
+		if c.Terminal == nil || d.keep.Key == "" && d.terminals == nil {
+			return out, workspace.ErrAccess
+		}
+		if c.Terminal.Action == "list" {
+			list := []jobs.TerminalStatus{}
+			if d.terminals != nil {
+				list = d.terminals.List()
+			} else if d.keep.active() {
+				return d.keep.execute(ctx, alias, c)
+			}
+			return devResult{Terminals: &list}, nil
+		}
+		if !c.Terminal.Valid() {
+			return out, jobs.ErrTerminal
+		}
+		if c.Terminal.Action == "read" || c.Terminal.Action == "status" {
+			return d.terminalCall(ctx, root, alias, c)
+		}
 	case "list_tasks":
 		list := d.tasks.List()
+		if d.keep.active() {
+			kept, err := d.keep.execute(ctx, alias, c)
+			if err != nil {
+				return out, err
+			}
+			if kept.Tasks == nil {
+				return out, errLost
+			}
+			list = append(list, (*kept.Tasks)...)
+		}
 		out.Tasks = &list
 		return out, nil
 	case "task_status", "task_logs", "cancel_task":
+		if c.Query != nil && d.keep.Key != "" && strings.HasPrefix(c.Query.ID, d.keep.prefix(alias)+".") {
+			return d.keep.execute(ctx, alias, c)
+		}
 		if c.Query == nil || !validTaskID(c.Query.ID) || !strings.HasPrefix(c.Query.ID, c.Workspace+".") {
 			return out, jobs.ErrMissing
 		}
@@ -358,14 +440,18 @@ func (d *development) dispatch(ctx context.Context, root *os.Root, alias string,
 		return out, workspace.ErrEdit
 	}
 	out.ID = c.ID
-	// Serialize the entire preflight and commit, even for aliases of one directory.
-	select {
-	case d.edits <- struct{}{}:
-		defer func() { <-d.edits }()
-	case <-ctx.Done():
-		return out, ctx.Err()
-	case <-d.tasks.Lifetime.Done():
-		return out, workspace.ErrAccess
+	persistent := c.Tool == "terminal" || c.Command != nil && c.Command.Keep
+	// File operations still serialize preflight and commit across aliases.
+	// PTYs, retained launches and their receipts use only a short ID lock.
+	if !persistent && !(c.Tool == "operation_status" && (d.terminals != nil || d.keep.Key != "")) {
+		select {
+		case d.edits <- struct{}{}:
+			defer func() { <-d.edits }()
+		case <-ctx.Done():
+			return out, ctx.Err()
+		case <-d.tasks.Lifetime.Done():
+			return out, workspace.ErrAccess
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return out, err
@@ -373,20 +459,37 @@ func (d *development) dispatch(ctx context.Context, root *os.Root, alias string,
 	if d.tasks.Lifetime.Err() != nil {
 		return out, workspace.ErrAccess
 	}
-	input, _ := json.Marshal(c)
-	hash := digest(input)
-	for _, r := range d.receipts {
-		if r.workspace == c.Workspace && r.id == c.ID && time.Now().Before(r.validUntil) {
-			if c.Tool == "operation_status" || hash == r.hash {
-				return r.out, nil
+	key := c.Workspace + "/" + c.ID
+	record := receipt{workspace: c.Workspace, id: c.ID, hash: c.receiptHash()}
+	if cached, err := d.reserveOperation(key, record, c.Tool); err != nil || cached != nil {
+		if cached != nil {
+			return *cached, nil
+		}
+		if err == errUnknownOp && d.keep.active() {
+			return d.keep.execute(ctx, alias, c)
+		}
+		return out, err
+	}
+	defer func() {
+		d.ops.Lock()
+		defer d.ops.Unlock()
+		delete(d.pending, key)
+		if !record.validUntil.IsZero() {
+			if len(d.receipts) == 128 {
+				d.receipts = append(d.receipts[:0], d.receipts[1:]...)
 			}
+			d.receipts = append(d.receipts, record)
+		}
+	}()
+	if !persistent && d.keep.active() {
+		_, e := d.keep.execute(ctx, alias, devCall{Tool: "operation_status", ID: c.ID})
+		if e == nil {
 			return out, workspace.ErrConflict
 		}
+		if !errors.Is(e, errUnknownOp) {
+			return out, e
+		}
 	}
-	if c.Tool == "operation_status" {
-		return out, errUnknownOp
-	}
-	key := c.Workspace + "/" + c.ID
 	if c.Tool == "upload_edit" {
 		if c.Part == nil {
 			return out, workspace.ErrEdit
@@ -401,18 +504,13 @@ func (d *development) dispatch(ctx context.Context, root *os.Root, alias string,
 		}
 		c.Tool = c.Part.Tool
 		c.Mutation = m
-	} else if d.uploads[key] != nil {
-		return out, workspace.ErrConflict
 	}
-	if c.Tool == "exec_command" {
-		if c.Command == nil {
-			return out, jobs.ErrInvalid
+	if c.Tool == "terminal" || c.Tool == "exec_command" {
+		result, err := d.execute(ctx, root, alias, c)
+		if err != nil || persistent && d.terminals == nil {
+			return result, err
 		}
-		status, e := d.tasks.Start(ctx, root, c.Workspace, alias, *c.Command)
-		if e != nil {
-			return out, e
-		}
-		out.Task = &status
+		out = result
 	} else {
 		if c.Mutation == nil {
 			return out, workspace.ErrEdit
@@ -423,48 +521,77 @@ func (d *development) dispatch(ctx context.Context, root *os.Root, alias string,
 		}
 		out.Edit = &res
 	}
-	if len(d.receipts) == 128 {
-		d.receipts = append(d.receipts[:0], d.receipts[1:]...)
-	}
-	d.receipts = append(d.receipts, receipt{c.Workspace, c.ID, hash, time.Now().Add(30 * time.Minute), out})
+	record.out, record.validUntil = out, time.Now().Add(30*time.Minute)
 	return out, nil
+}
+
+func (d *development) reserveOperation(key string, want receipt, tool string) (*devResult, error) {
+	d.ops.Lock()
+	defer d.ops.Unlock()
+	if d.pending[key] {
+		return nil, workspace.ErrBusy
+	}
+	for _, r := range d.receipts {
+		if r.workspace == want.workspace && r.id == want.id && time.Now().Before(r.validUntil) {
+			if tool == "operation_status" || r.hash == want.hash {
+				return &r.out, nil
+			}
+			return nil, workspace.ErrConflict
+		}
+	}
+	if tool == "operation_status" {
+		return nil, errUnknownOp
+	}
+	if tool != "upload_edit" && d.uploads[key] != nil {
+		return nil, workspace.ErrConflict
+	}
+	if d.pending == nil {
+		d.pending = make(map[string]bool)
+	}
+	d.pending[key] = true
+	return nil, nil
+}
+
+func (d *development) execute(ctx context.Context, root *os.Root, alias string, c devCall) (devResult, error) {
+	if c.Tool == "terminal" {
+		return d.terminalCall(ctx, root, alias, c)
+	}
+	if c.Command == nil {
+		return devResult{}, jobs.ErrInvalid
+	}
+	if c.Command.Keep && d.terminals == nil {
+		if d.keep.Key == "" {
+			return devResult{}, workspace.ErrAccess
+		}
+		return d.keep.execute(ctx, alias, c)
+	}
+	status, err := d.tasks.Start(ctx, root, c.Workspace, alias, *c.Command)
+	if err != nil {
+		return devResult{}, err
+	}
+	return devResult{ID: c.ID, Task: &status}, nil
 }
 
 var errUnknownOp = errors.New("no operation receipt in this workspace; verify remote state")
 
 func safeDevError(err error) error {
-	for _, e := range []error{jobs.ErrFull, jobs.ErrInvalid, jobs.ErrMissing, jobs.ErrStart, jobs.ErrWait, jobs.ErrStop, errUnknownOp} {
+	for _, e := range []error{errLost, errUncertain, jobs.ErrInput, jobs.ErrTerminal, jobs.ErrShell, jobs.ErrPreparing, jobs.ErrAttached, jobs.ErrFull, jobs.ErrInvalid, jobs.ErrMissing, jobs.ErrStart, jobs.ErrWait, jobs.ErrStop, errUnknownOp} {
 		if err.Error() == e.Error() {
 			return e
 		}
 	}
 	return workspace.SafeError(err)
 }
-func registerWorkerDevelopment(s *mcp.Server, w *projects, regular chan struct{}) {
-	cancellation := make(chan struct{}, 1)
+func registerWorkerDevelopment(s *mcp.Server, w *projects) {
 	mcp.AddTool(s, &mcp.Tool{Name: "develop", Description: "Perform a scoped operation under the current grant."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in workerRequest[devCall]) (*mcp.CallToolResult, devResult, error) {
-			w.mu.RLock()
-			defer w.mu.RUnlock()
-			root := w.roots[in.Root]
-			if root == nil || in.Grant != w.grant {
-				return nil, devResult{Error: workspace.ErrAccess.Error()}, nil
+			slots := w.slots.regular
+			if in.Input.cancellation() {
+				slots = w.slots.cancellation
 			}
-			slots := regular
-			if in.Input.Tool == "cancel_task" {
-				slots = cancellation
-			}
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			default:
-				return nil, devResult{Error: workspace.ErrBusy.Error()}, nil
-			}
-			ctx, cancel := context.WithTimeout(ctx, toolTimeout*3/4)
-			defer cancel()
-			stop := context.AfterFunc(w.dev.tasks.Lifetime, cancel)
-			defer stop()
-			out, err := w.dev.dispatch(ctx, root, in.Root, in.Input)
+			out, err := projectCall(ctx, w, slots, in, func(ctx context.Context, root *os.Root, call devCall) (devResult, error) {
+				return w.dev.dispatch(ctx, root, in.Root, call)
+			})
 			if err != nil {
 				return nil, devResult{Error: safeDevError(err).Error()}, nil
 			}
@@ -482,6 +609,14 @@ func (r *registry) callDev(ctx context.Context, loc projectRef, c devCall) (devR
 	if err != nil {
 		return zero, err
 	}
+	if c.retainedStart() {
+		l.starts.Add(1)
+		defer l.starts.Add(-1)
+		c.StartGeneration = l.startGeneration.Load()
+		if l.upgrading.Load() || r.get(w.Host) != l {
+			return zero, workspace.ErrBusy
+		}
+	}
 	if !allowed(w.Access, c.Tool) {
 		return zero, workspace.ErrAccess
 	}
@@ -491,11 +626,11 @@ func (r *registry) callDev(ctx context.Context, loc projectRef, c devCall) (devR
 		return zero, errors.New("request too large; use upload_edit for edits")
 	}
 	risk := c.ID != "" && c.Tool != "operation_status"
-	if c.Query == nil && c.Tool != "list_tasks" && !operationID.MatchString(c.ID) {
+	if c.Query == nil && c.Tool != "list_tasks" && c.Tool != "terminal" && !operationID.MatchString(c.ID) {
 		return zero, workspace.ErrEdit
 	}
 	slots := l.workspaceCalls
-	if c.Tool == "cancel_task" {
+	if c.cancellation() {
 		slots = l.cancelCalls
 	}
 	raw, err := l.callWithSlots(ctx, "develop", req, slots)
@@ -523,25 +658,39 @@ func (r *registry) callDev(ctx context.Context, loc projectRef, c devCall) (devR
 		return zero, errors.New("invalid development response")
 	}
 	if data.Error != "" {
-		return zero, safeDevError(errors.New(data.Error))
+		err := safeDevError(errors.New(data.Error))
+		if risk && (err == errUncertain || err == jobs.ErrInput) {
+			return zero, fmt.Errorf("op_id=%s %w", c.ID, err)
+		}
+		return zero, err
 	}
 	return devReply{w, data}, nil
 }
 func validDevResult(l *link, w handleInfo, c devCall, d devResult) bool {
 	if d.Error != "" {
-		return d.ID == "" && d.Task == nil && d.Tasks == nil && d.Edit == nil && d.Next == 0
+		return d.Terminal == nil && d.Terminals == nil && d.ID == "" && d.Task == nil && d.Tasks == nil && d.Edit == nil && d.Next == 0
 	}
 	if c.ID != d.ID || d.Next < 0 {
 		return false
 	}
 	// Only one result kind may acknowledge a request.
 	kinds := 0
-	for _, present := range []bool{d.Task != nil, d.Tasks != nil, d.Edit != nil, d.Next > 0} {
+	for _, present := range []bool{d.Terminal != nil, d.Terminals != nil, d.Task != nil, d.Tasks != nil, d.Edit != nil, d.Next > 0} {
 		if present {
 			kinds++
 		}
 	}
 	if kinds != 1 {
+		return false
+	}
+	if c.Tool == "terminal" {
+		return validTerminalResult(l, w, c, d)
+	}
+	if c.Tool == "operation_status" && d.Terminal != nil {
+		t := d.Terminal
+		return l.recovery != nil && t.Root == w.Root && validTaskID(t.ID) && strings.HasPrefix(t.ID, l.recovery.prefix(t.Root)+".") && t.Valid(jobs.TerminalRequest{})
+	}
+	if d.Terminal != nil || d.Terminals != nil {
 		return false
 	}
 	if c.Tool == "list_tasks" {
@@ -550,7 +699,7 @@ func validDevResult(l *link, w handleInfo, c devCall, d devResult) bool {
 		}
 		for _, t := range *d.Tasks {
 			handle, ok := l.workspaces[t.Root]
-			if !ok || !t.Valid() || !validTaskID(t.ID) || !strings.HasPrefix(t.ID, handle.Workspace+".") {
+			if !ok || !t.Valid() || !validTaskID(t.ID) || !l.taskMatches(handle, t) {
 				return false
 			}
 		}
@@ -558,7 +707,7 @@ func validDevResult(l *link, w handleInfo, c devCall, d devResult) bool {
 	}
 	if d.Task != nil {
 		return (c.Tool == "exec_command" || c.Tool == "operation_status" || c.Query != nil) && validTaskID(d.Task.ID) &&
-			strings.HasPrefix(d.Task.ID, w.Workspace+".") && d.Task.Root == w.Root && (c.Query == nil || c.Query.ID == d.Task.ID) && d.Task.ValidFor(c.Tool, c.Query)
+			l.taskMatches(w, d.Task.Status) && (c.Command == nil || c.Command.Keep == d.Task.Keep) && d.Task.Root == w.Root && (c.Query == nil || c.Query.ID == d.Task.ID) && d.Task.ValidFor(c.Tool, c.Query)
 	}
 	if c.Command != nil || c.Query != nil {
 		return false

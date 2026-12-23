@@ -423,6 +423,9 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 		r.mu.RUnlock()
 	}
 	cmd := h.sshCmd(parent, d, h.hostKeys(d), "yes", "exec "+remoteDir(d)+"/"+executable(d)+" worker")
+	// A foreground Hub handles Ctrl+C by revoking live grants first.
+	// Keep its SSH transport alive until that shutdown completes.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cleanup, err := passwordPrompt(cmd, pw)
 	if err != nil {
 		return zero, err
@@ -446,10 +449,28 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 	if v.Version != d.Version || v.Arch != d.Arch || v.Hash != d.Build {
 		return zero, errors.New("running SSH worker does not match the registered build")
 	}
+	if err = r.deliverClosed(p, d.ID); err != nil {
+		return zero, err
+	}
 	var live *link
 	if s != nil {
-		live, err = prepareGrant(p, configuration{Roots: roots, Access: s.info.Access, Force: true})
+		live, err = prepareGrant(p, configuration{Recovery: s.nextRecovery(old != nil, p.hash), Roots: roots, Access: s.info.Access, Force: true})
 		if err != nil {
+			if old == nil && errors.Is(err, errRootRejected) {
+				// Keep the authenticated retry transport alive to revoke the
+				// old scope. A failed upgrade must preserve its current grant.
+				r.mu.Lock()
+				rejected := r.byHost[d.Host] == s && r.peers[d.Host] == nil && s.info.Generation != 0
+				if rejected {
+					defer s.stop()
+					s.stop = func() {}
+					r.finishLocked(s, "roots_rejected")
+				}
+				r.mu.Unlock()
+				if rejected {
+					r.deliverClosed(p, d.ID)
+				}
+			}
 			return zero, err
 		}
 	}
@@ -485,7 +506,7 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 	return s.info, err
 }
 
-func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, access string, add bool, ask promptFunc, progress func() error) (sessionInfo, error) {
+func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, access string, offline time.Duration, add bool, ask promptFunc, progress func() error) (sessionInfo, error) {
 	var zero sessionInfo
 	pw, err := h.credentials(ctx, d, ask)
 	if err != nil {
@@ -508,7 +529,7 @@ func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, a
 	if ctx.Err() != nil {
 		return zero, ctx.Err()
 	}
-	s, err := h.reserveAccess(d, roots, access)
+	s, err := h.reserveAccess(d, roots, access, offline)
 	if err != nil {
 		return zero, err
 	}

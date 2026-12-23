@@ -103,6 +103,15 @@ result receipt --host edge --root api --op-id mark |
 ip netns exec hub ss -4Hnt state established '( sport = :9443 and dst 192.0.2.1 )' | grep -q .
 echo 'PASS reverse mTLS through source NAT'
 
+tty_id=$(result terminal open --host edge --root api | jq -er '.data.terminal | select(.ready == true) | .terminal_id | strings | select(length>0)')
+result terminal run "$tty_id" -- 'echo $$ >> shellpid; export KEPT=yes' |
+    jq -e '.data.terminal.command_exit_code == 0' >/dev/null
+shell_pid=$(cat /run/edge-project/shellpid)
+[[ $shell_pid =~ ^[1-9][0-9]*$ ]]
+kill -0 "$shell_pid"
+kept=$(result exec --host edge --root api --keep --yield-time 100ms -- \
+    'echo $$ >> running; while ! test -e finish; do sleep .2; done; echo complete; exit 7' |
+    jq -er '.data.task | select(.state == "running" and .keep == true) | .task_id | strings | select(length>0)')
 # Drop both directions without stopping a process or sending TCP resets.
 nft 'add chain ip gateway outage { type filter hook forward priority -10; policy drop; }'
 start=$SECONDS
@@ -125,6 +134,8 @@ while true; do
 done
 kill -0 "$first"
 check_remaining
+[[ $(wc -l < /run/edge-project/running) == 1 ]]
+kill -0 "$(cat /run/edge-project/running)"
 echo "PASS silent outage detected after ${elapsed}s, other route intact"
 nft delete chain ip gateway outage
 
@@ -136,6 +147,14 @@ result read --host edge --root api --path marker |
     jq -e '.access == "exec" and .data.content == "once\n"' >/dev/null
 result exec --host edge --root api -- 'cat marker' |
     jq -e '.data.task.exit_code == 0 and .data.task.stdout.content == "once\n"' >/dev/null
+result terminal run "$tty_id" -- 'test "$KEPT" = yes && echo $$ > resumed && touch finish' |
+    jq -e '.data.terminal.command_exit_code == 0' >/dev/null
+[[ $(cat /run/edge-project/resumed) == "$shell_pid" ]]
+[[ $(wc -l < /run/edge-project/shellpid) == 1 && $(cat /run/edge-project/shellpid) == "$shell_pid" ]]
+result task status "$kept" --yield-time 3s |
+    jq -e --arg id "$kept" '.data.task | .task_id == $id and .exit_code == 7 and .stdout.content == "complete\n"' >/dev/null
+[[ $(wc -l < /run/edge-project/running) == 1 ]]
+echo 'PASS kept the original shell, environment and one running command'
 echo 'PASS re-dial on the same session with a new generation, preserved permission and no replay'
 grep -Fq "host=edge session=$sid reverse command termination unconfirmed" /run/hub.log
 echo 'PASS lost connection reported unconfirmed command cleanup for the original session'
@@ -144,6 +163,11 @@ result session close "$sid" | jq -e --arg id "$sid" '.id == $id and .state == "c
 kill -0 "$first"
 result device show edge | jq -e '.online and (.authorized|not)' >/dev/null
 check_remaining
+for attempt in {1..100}; do
+    [[ -e /proc/$shell_pid/exe ]] || break
+    sleep .04
+done
+[[ ! -e /proc/$shell_pid/exe ]]
 echo 'PASS close left standby peer and removed gateway access'
 
 # Exercise normal supervisor shutdown with a live process in its own group.

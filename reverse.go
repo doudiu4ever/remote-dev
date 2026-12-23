@@ -64,6 +64,8 @@ const (
 )
 
 type workerRuntime struct {
+	cleanup         *sync.WaitGroup
+	slots           projectSlots
 	validating      *atomic.Bool
 	needsSupervisor bool
 	dir             string
@@ -328,12 +330,33 @@ func serveReverse(ctx context.Context, dir string) error {
 	// A directory lookup can remain in the kernel across retries. A new
 	// transport in this process must not start a second outstanding lookup.
 	var validating atomic.Bool
+	// Outstanding filesystem calls continue to count against the same
+	// Worker limits even after the transport that submitted them is gone.
+	slots := newProjectSlots()
+	// Redial without waiting for slow project I/O, but give deferred
+	// cleanup from every connection a chance to finish before process exit.
+	var cleanup sync.WaitGroup
+	defer func() {
+		done := make(chan struct{})
+		go func() {
+			cleanup.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(toolTimeout):
+			log.Print("worker stopped before project cleanup finished")
+		}
+	}()
 	for ctx.Err() == nil {
 		_, trialErr := os.Stat(filepath.Join(updates(dir), "trial"))
 		if trialErr != nil && !os.IsNotExist(trialErr) {
 			return trialErr
 		}
-		w := &workerRuntime{dir: dir, trial: trialErr == nil, needsSupervisor: needsSupervisor, validating: &validating}
+		w := &workerRuntime{
+			dir: dir, trial: trialErr == nil, needsSupervisor: needsSupervisor,
+			validating: &validating, slots: slots, cleanup: &cleanup,
+		}
 		if err := loadJSON(filepath.Join(dir, "device.json"), &w.cred); err != nil {
 			return err
 		}

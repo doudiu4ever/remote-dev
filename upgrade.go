@@ -314,6 +314,13 @@ func (h *hub) upgrade(ctx context.Context, d device, dir string, ask promptFunc,
 	}
 	want := build{pkg.hash, pkg.version}
 	current := build{p.hash, p.version}
+	if current != want {
+		release, err := r.guardUpgrade(ctx, d.Host, p)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	if current == want {
 		if p.syncFailed {
 			return errUpgradeSync
@@ -404,6 +411,13 @@ func (h *hub) upgradeSSH(ctx context.Context, d device, dir string, ask promptFu
 	if err != nil {
 		return err
 	}
+	if old != nil && (old.hash != pkg.hash || old.version != pkg.version) {
+		release, err := r.guardUpgrade(ctx, d.Host, old)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	// A running Worker can outlive its executable. Check the file used for
 	// reconnects even when the current process needs no restart.
 	if err = h.deploy(ctx, &d, pw, &pkg, progress); err != nil {
@@ -427,6 +441,62 @@ func (h *hub) upgradeSSH(ctx context.Context, d device, dir string, ask promptFu
 			return ctx.Err()
 		}
 		return fmt.Errorf("upgrade failed, previous version restored: %w", err)
+	}
+	return nil
+}
+
+type retainedCheck struct {
+	Snapshot   bool   `json:"snapshot,omitempty"`
+	Generation uint64 `json:"generation"`
+	Grant      string `json:"grant"`
+}
+type retainedIDs struct {
+	IDs []string `json:"ids"`
+}
+
+// Prevent new retained starts while the registered peer is checked and
+// replaced. A replacement of that peer itself invalidates the upgrade.
+func (r *registry) guardUpgrade(ctx context.Context, name string, p *peer) (func(), error) {
+	l := r.get(name)
+	if l == nil || l.access != accessExec || l.recovery == nil {
+		return func() {}, nil
+	}
+	if l.session != p.base.session || !l.upgrading.CompareAndSwap(false, true) {
+		return nil, errors.New("upgrade or connection change in progress")
+	}
+	release := func() { l.upgrading.Store(false) }
+	// Report known blockers even when a concurrent launch is stuck before
+	// registering its own ID. A snapshot alone cannot authorize a switch.
+	if err := r.checkRetained(ctx, name, l, retainedCheck{Grant: l.grant, Snapshot: true}); err != nil {
+		release()
+		return nil, err
+	}
+	if l.starts.Load() != 0 {
+		release()
+		return nil, errors.New("retained job start in progress; retry upgrade")
+	}
+	// Advance even on a lost reply. Only new starts submitted after
+	// release can carry this generation, and late checks cannot rewind it.
+	check := retainedCheck{Grant: l.grant, Generation: l.startGeneration.Add(1)}
+	if err := r.checkRetained(ctx, name, l, check); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (r *registry) checkRetained(ctx context.Context, name string, l *link, check retainedCheck) error {
+	out, err := invoke[retainedIDs](ctx, l.session, "retained_jobs", check)
+	if err != nil || r.get(name) != l || out.IDs == nil {
+		return errors.New("could not confirm retained jobs before upgrade")
+	}
+	for _, id := range out.IDs {
+		if !validTaskID(id) {
+			return errors.New("invalid retained job ID")
+		}
+	}
+	if len(out.IDs) > 0 {
+		return fmt.Errorf("close active terminals or wait for retained tasks before upgrade: %v", out.IDs)
 	}
 	return nil
 }

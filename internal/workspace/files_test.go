@@ -72,6 +72,23 @@ func TestAuthorization(t *testing.T) {
 	}
 }
 
+func TestRootOpenError(t *testing.T) {
+	for _, tc := range []struct {
+		cause, retry error
+	}{
+		{unix.EMFILE, ErrBusy}, {unix.ENFILE, ErrBusy}, {unix.ETIMEDOUT, context.DeadlineExceeded},
+		{unix.ENOENT, nil}, {unix.EACCES, nil}, {unix.ENOTDIR, nil},
+	} {
+		err := rootOpenError("api", &os.PathError{Op: "open", Path: "/private/project", Err: tc.cause})
+		if err == nil || strings.Contains(err.Error(), "/private/project") {
+			t.Fatal("unredacted or missing error", err)
+		}
+		if tc.retry != nil && !errors.Is(err, tc.retry) || tc.retry == nil && (errors.Is(err, ErrBusy) || errors.Is(err, context.DeadlineExceeded)) {
+			t.Fatal("unexpected retry classification", tc.cause, err)
+		}
+	}
+}
+
 func TestReadChunks(t *testing.T) {
 	data := map[string]string{
 		".env": "hidden\n", "empty": "", "utf": strings.Repeat("界", 10000),

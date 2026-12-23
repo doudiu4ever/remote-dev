@@ -68,15 +68,25 @@ func OpenRoots(specs Specs) (Directories, error) {
 		root, err := openAbsoluteDirectory(dir)
 		if err != nil {
 			roots.Close()
-			// Classify a timeout without propagating the authorized path.
-			if errors.Is(err, unix.ETIMEDOUT) {
-				return nil, context.DeadlineExceeded
-			}
-			return nil, fmt.Errorf("cannot open workspace root %s", alias)
+			return nil, rootOpenError(alias, err)
 		}
 		roots[alias] = root
 	}
 	return roots, nil
+}
+
+// Keep retryable failures distinct without exposing the authorized path.
+// During a redial, outstanding operations can still pin the previous
+// grant's directory and log descriptors.
+func rootOpenError(alias string, err error) error {
+	switch {
+	case errors.Is(err, unix.ETIMEDOUT):
+		return context.DeadlineExceeded
+	case errors.Is(err, unix.EMFILE), errors.Is(err, unix.ENFILE):
+		return ErrBusy
+	default:
+		return fmt.Errorf("cannot open workspace root %s", alias)
+	}
 }
 
 // Each SSH reconnect starts a new process. A directory may have become a

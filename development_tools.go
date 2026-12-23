@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -115,6 +114,7 @@ func expose[I any](s *mcp.Server, name, desc string, read bool, fn func(context.
 }
 
 func (r *registry) developmentTools(s *mcp.Server) {
+	r.terminalTool(s)
 	for name, desc := range map[string]string{
 		"write_file":  "Create UTF-8 content at path, or supply base_hash from read_file(with_hash=true) to replace.",
 		"edit_file":   "Replace unique exact text at path. Supply edits with old_text/new_text matching disjoint regions of the original.",
@@ -132,7 +132,7 @@ func (r *registry) developmentTools(s *mcp.Server) {
 		func(ctx context.Context, in operation) (devReply, error) {
 			return r.callDev(ctx, in.projectRef, devCall{Tool: "operation_status", ID: in.ID})
 		})
-	expose(s, "exec_command", "Run an independent shell command on the authorized host with Worker account permissions. Relative cwd, optional env. Wait 10000 ms by default, timeout_ms absent/0 means no runtime limit. Poll task_id while running.", false,
+	expose(s, "exec_command", "Run an independent shell command on the authorized host with Worker account permissions. Relative cwd, optional env. Wait 10000 ms by default, timeout_ms absent/0 means no runtime limit. Poll task_id while running. Set keep=true to survive temporary network loss in the same session.", false,
 		func(ctx context.Context, in commandRequest) (devReply, error) {
 			out, err := r.callDev(ctx, in.projectRef, devCall{Tool: "exec_command", ID: in.ID, Command: &in.Command})
 			if err != nil {
@@ -161,7 +161,10 @@ func (r *registry) developmentTools(s *mcp.Server) {
 			if !validTaskID(q.ID) {
 				return devReply{}, jobs.ErrMissing
 			}
-			ref := projectRef{Workspace: q.ID[:strings.LastIndexByte(q.ID, '.')]}
+			ref, err := r.taskLocation(q.ID)
+			if err != nil {
+				return devReply{}, err
+			}
 			out, err := r.callDev(ctx, ref, devCall{Tool: name, Query: &q})
 			if err != nil || name == "task_logs" {
 				return out, err

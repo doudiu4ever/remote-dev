@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -680,6 +681,88 @@ func TestWorkerCancellationWhileWorkspaceBusy(t *testing.T) {
 	t.Fatal("worker cancellation waited for workspace lock")
 }
 
+func TestReverseDisconnectLeavesBlockedCallBounded(t *testing.T) {
+	t.Run("disconnect", func(t *testing.T) { checkBlockedDisconnect(t, false) })
+	t.Run("revoke before disconnect", func(t *testing.T) { checkBlockedDisconnect(t, true) })
+}
+
+func checkBlockedDisconnect(t *testing.T, revoke bool) {
+	ctx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+	remote := &workerRuntime{slots: newProjectSlots()}
+	w := newProjects(ctx, remote)
+	defer w.close()
+	dir := t.TempDir()
+	_, conf, err := w.configure(ctx, nil, configuration{Grant: "old", Access: accessExec, Roots: workspace.Specs{"api": dir}})
+	if err != nil || conf.Rejected {
+		t.Fatal(conf, err)
+	}
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	defer release()
+	returned := make(chan error, 1)
+	drained := make(chan error, 1)
+	go func() {
+		req := workerRequest[string]{Grant: "old", Root: "api"}
+		_, err := projectCall(t.Context(), w, w.slots.regular, req, func(ctx context.Context, root *os.Root, _ string) (bool, error) {
+			close(entered)
+			<-unblock
+			drained <- ctx.Err()
+			return false, ctx.Err()
+		})
+		returned <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("call never started")
+	}
+	revoked := make(chan configured, 1)
+	if revoke {
+		cancelled := w.dev.tasks.Lifetime.Done()
+		go func() { revoked <- w.revoke("standby") }()
+		select {
+		case <-cancelled:
+		case <-time.After(time.Second):
+			t.Fatal("revoke waited for a blocked reader before cancelling work")
+		}
+	}
+	disconnect()
+	if revoke {
+		select {
+		case result := <-revoked:
+			if !result.Rejected || !result.StopFailed {
+				t.Fatal("revoke acknowledged unconfirmed cleanup", result)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("pending revoke prevented redial")
+		}
+	}
+	select {
+	case err := <-returned:
+		if err != workspace.ErrAccess || !w.draining.Load() {
+			t.Fatal("old connection still active", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked call prevented redial")
+	}
+	next := newProjects(t.Context(), remote)
+	defer next.close()
+	if len(next.slots.regular) != 1 || len(next.slots.cancellation) != 0 {
+		t.Fatal("lost outstanding call or reserved cancellation slot")
+	}
+	release()
+	select {
+	case err := <-drained:
+		if err != context.Canceled {
+			t.Fatal("old call not canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("old call did not drain")
+	}
+}
+
 func TestRevokeWhileWorkspaceBusy(t *testing.T) {
 	w := newProjects(t.Context(), nil)
 	defer w.close()
@@ -900,8 +983,7 @@ func TestCancellationWithSaturatedSlots(t *testing.T) {
 		t.Fatal(conf, err)
 	}
 	server := mcp.NewServer(impl("worker"), nil)
-	workerSlots := make(chan struct{}, 4)
-	registerWorkerDevelopment(server, w, workerSlots)
+	registerWorkerDevelopment(server, w)
 	a, b := mcp.NewInMemoryTransports()
 	go server.Run(ctx, a)
 	c, err := dialMCP(ctx, b)
@@ -920,7 +1002,7 @@ func TestCancellationWithSaturatedSlots(t *testing.T) {
 	}
 	query := &jobs.Query{ID: created.Data.Task.ID}
 	for range 4 {
-		workerSlots <- struct{}{}
+		w.slots.regular <- struct{}{}
 		l.workspaceCalls <- struct{}{}
 	}
 	if _, err := r.callDev(ctx, ref, devCall{Tool: "task_status", Query: query}); err != workspace.ErrBusy {

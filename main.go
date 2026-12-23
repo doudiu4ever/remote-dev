@@ -23,7 +23,7 @@ var usage = `remote-dev ` + version + `  Linux device manager and development MC
   remote-dev init --dir DIR [--cert-ttl 720h]
   export REMOTE_DEV_DIR=DIR
   remote-dev hub [--listen 127.0.0.1:9443 | off] [--ssh-config PATH] [--bin-dir DIR]
-  remote-dev device add --host NAME [--writable | --exec] (--ssh ALIAS | --ip IP --user USER [--port N] (--identity FILE | --password)) [--root api=/srv/api]
+  remote-dev device add --host NAME [--writable | --exec [--offline 30m]] (--ssh ALIAS | --ip IP --user USER [--port N] (--identity FILE | --password)) [--root api=/srv/api]
   remote-dev device invite --host NAME [--to HOST:PORT] [--ttl 24h] [--out FILE] [--require-approval] [--root api=/srv/api]
   remote-dev device list | pending
   remote-dev device show|remove|revoke|approve|reject|rotate NAME
@@ -31,7 +31,7 @@ var usage = `remote-dev ` + version + `  Linux device manager and development MC
   remote-dev device upgrade NAME [--bin-dir DIR]
   remote-dev enroll --dir DIR --invite FILE
   remote-dev reverse --dir DIR
-  remote-dev session open --host NAME [--writable | --exec] [--root api=/srv/api]
+  remote-dev session open --host NAME [--writable | --exec [--offline 30m]] [--root api=/srv/api]
   remote-dev session roots NAME [--force] [--root api=/srv/api]
   remote-dev session list [--all]
   remote-dev session show|close ID
@@ -45,9 +45,16 @@ var usage = `remote-dev ` + version + `  Linux device manager and development MC
   remote-dev write|edit --host NAME --root ALIAS --path FILE [--file FILE|-] [--base-hash SHA256]
   remote-dev patch --host NAME --root ALIAS [--file FILE|-] [--hashes JSON]
   remote-dev receipt --host NAME --root ALIAS --op-id ID
-  remote-dev exec --host NAME --root ALIAS [--cwd DIR] [--env NAME=value] [--yield-time 10s] [--timeout 0s] -- 'command'
+  remote-dev exec --host NAME --root ALIAS [--cwd DIR] [--env NAME=value] [--yield-time 10s] [--timeout 0s] [--keep] -- 'command'
   remote-dev task list --host NAME
   remote-dev task status|logs|cancel ID [--stream stdout|stderr] [--offset N | --tail N]
+  remote-dev terminal open --host NAME --root ALIAS [--cwd DIR] [--shell bash|sh] [--rows N --cols N]
+  remote-dev terminal list --host NAME
+  remote-dev terminal run ID [--yield-time 10s] -- COMMAND
+  remote-dev terminal write ID [--base64] -- INPUT
+  remote-dev terminal read ID [--offset N] [--limit N]
+  remote-dev terminal resize ID --rows N --cols N
+  remote-dev terminal status|attach|close ID
   remote-dev mcp     -dir ./keys/hub
   remote-dev worker  (stdio, started via SSH)
 Default read-only. --exec grants full system account permissions. Repeat --root to authorize multiple directories.`
@@ -77,7 +84,7 @@ func main() {
 				switch os.Args[1] {
 				case "hub", "worker", "reverse", "serve", "mcp":
 					return
-				case "write", "edit", "patch", "exec", "task":
+				case "write", "edit", "patch", "exec", "task", "terminal":
 					log.Print(err)
 				}
 			}
@@ -125,6 +132,12 @@ func run(ctx context.Context, args []string) error {
 	if op == "session" || op == "device" {
 		return adminCLI(ctx, op, args[1:])
 	}
+	if op == "terminal" {
+		return terminalCLI(ctx, args[1:])
+	}
+	if op == "keeper" && len(args) == 1 {
+		return serveKeeper(ctx)
+	}
 	if op == "demo" && len(args) == 1 {
 		return demo(ctx)
 	}
@@ -136,10 +149,12 @@ func run(ctx context.Context, args []string) error {
 		return workspaceCLI(ctx, op, args[1:])
 	}
 	if op == "worker" && len(args) == 1 {
-		// An SSH peer may disconnect during a response. Let worker return
-		// through its normal cleanup instead of exiting on a broken stdout.
-		ctx, stop := signal.NotifyContext(ctx, syscall.SIGPIPE)
-		defer stop()
+		// A broken stdout must go through normal cleanup. SIGPIPE can
+		// also come from a local keeper socket, so rely on the actual
+		// stdio errors to detect the end of this SSH connection.
+		brokenPipe := make(chan os.Signal, 1)
+		signal.Notify(brokenPipe, syscall.SIGPIPE)
+		defer signal.Stop(brokenPipe)
 		return stdioWorker(ctx, os.Stdin, os.Stdout)
 	}
 	var dir, host, listen, config, invite, binDir string
@@ -186,7 +201,7 @@ func run(ctx context.Context, args []string) error {
 		if listen == "" {
 			return errors.New("need listener or off")
 		}
-		h, err := startHub(ctx, dir, listen, config, binDir)
+		h, err := startHub(context.WithoutCancel(ctx), dir, listen, config, binDir)
 		if err != nil {
 			return err
 		}

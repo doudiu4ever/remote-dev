@@ -30,6 +30,18 @@ func TestSSHInputEndsWorkerLifetime(t *testing.T) {
 	}
 }
 
+func TestSSHOutputEndsWorkerLifetime(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	r, w := io.Pipe()
+	defer w.Close()
+	out := workerOutput{borrowedWriter{w}, cancel}
+	r.Close()
+	if _, err := out.Write([]byte("reply")); err != io.ErrClosedPipe || context.Cause(ctx) != err {
+		t.Fatal("output did not propagate disconnect", err, context.Cause(ctx))
+	}
+}
+
 // A silent network accepts writes but delivers nothing to the other end.
 // Leave both processes and the connection alive until the Hub decides to close it.
 type silentConn struct {

@@ -33,6 +33,7 @@ var ErrFull = errors.New("too many running tasks")
 var variable = regexp.MustCompile("^[a-zA-Z_][a-zA-Z_0-9]*$")
 
 type Command struct {
+	Keep    bool              `json:"keep,omitempty"`
 	Cmd     string            `json:"cmd"`
 	Cwd     string            `json:"cwd,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
@@ -40,6 +41,7 @@ type Command struct {
 	Yield   *int              `json:"yield_time_ms,omitempty"`
 }
 type Status struct {
+	Keep             bool   `json:"keep,omitempty"`
 	ID               string `json:"task_id"`
 	Root             string `json:"root"`
 	State            string `json:"state"`
@@ -112,7 +114,7 @@ func (t *task) groupStatus(group groupState) Status {
 		t.phase = taskFinished
 		return t.status
 	}
-	return Status{ID: t.status.ID, Root: t.status.Root, State: "running",
+	return Status{Keep: t.status.Keep, ID: t.status.ID, Root: t.status.Root, State: "running",
 		Started: t.status.Started, StopFailed: t.status.StopFailed || group == groupSurvived}
 }
 
@@ -166,6 +168,16 @@ func (m *Manager) Close() error {
 // CloseContext keeps task records and logs if a command is still in the
 // kernel when a workspace replacement times out.
 func (m *Manager) CloseContext(ctx context.Context) error {
+	if err := m.StopContext(ctx); err != nil {
+		return err
+	}
+	m.DiscardLogs()
+	return nil
+}
+
+// StopContext leaves logs in place until the other grant resources have
+// stopped successfully as well. The caller excludes new starts.
+func (m *Manager) StopContext(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var stopErr error
@@ -187,7 +199,6 @@ func (m *Manager) CloseContext(ctx context.Context) error {
 			return err
 		}
 	}
-	m.releaseLogs()
 	return nil
 }
 
@@ -252,10 +263,8 @@ func (m *Manager) Start(ctx context.Context, root *os.Root, workspace, alias str
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = time.Second
-	// Our own PID is never a child. Verify waitid is permitted before
-	// launching anything that may need timeout or process-group cleanup.
-	if waitLeader(os.Getpid()) != unix.ECHILD {
-		return zero, ErrWait
+	if err := CheckWait(); err != nil {
+		return zero, err
 	}
 	stdout, err := newLog()
 	if err != nil {
@@ -269,7 +278,7 @@ func (m *Manager) Start(ctx context.Context, root *os.Root, workspace, alias str
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	t := &task{cmd: cmd, out: stdout, err: stderr, done: make(chan struct{}), status: Status{
-		ID: workspace + "." + rand.Text(), Root: alias, Started: time.Now().UnixMilli(), State: "running",
+		Keep: c.Keep, ID: workspace + "." + rand.Text(), Root: alias, Started: time.Now().UnixMilli(), State: "running",
 	}}
 	m.mu.Lock()
 	active := m.starting
@@ -326,6 +335,15 @@ func (m *Manager) Start(ctx context.Context, root *os.Root, workspace, alias str
 	return t.output(), nil
 }
 
+// CheckWait checks waitid before starting a child that must be reaped.
+// Our own PID is never a child, so a permitted call returns ECHILD.
+func CheckWait() error {
+	if waitLeader(os.Getpid()) != unix.ECHILD {
+		return ErrWait
+	}
+	return nil
+}
+
 func waitLeader(pid int) error {
 	return waitChild(pid, unix.WNOWAIT)
 }
@@ -337,6 +355,24 @@ func waitChild(pid, flags int) error {
 			return err
 		}
 	}
+}
+
+// Reap waits for a started child when the caller needs no exit status.
+func Reap(cmd *exec.Cmd) {
+	finishWait(cmd, waitLeader(cmd.Process.Pid))
+}
+
+// When waitid(WNOWAIT) observed exit but Go's final wait was denied,
+// collect the same child without blocking. Keep the original wait error
+// and missing process state so callers cannot report an invented result.
+// The bool confirms both the initial exit observation and collection.
+func finishWait(cmd *exec.Cmd, observed error) (bool, error) {
+	err := cmd.Wait()
+	collected := cmd.ProcessState != nil
+	if observed == nil && !collected && !errors.Is(err, syscall.ECHILD) {
+		collected = waitChild(cmd.Process.Pid, unix.WNOHANG) == nil
+	}
+	return observed == nil && collected, err
 }
 
 type groupState uint8
@@ -437,14 +473,9 @@ func (t *task) wait(lifetime context.Context, timeout time.Duration) {
 		t.phase = taskReaping
 		t.mu.Unlock()
 	}
-	err := t.cmd.Wait()
+	_, err := finishWait(t.cmd, waitErr)
 	group := groupGone
 	if waitErr == nil {
-		// We observed the exit without reaping. If Go's final wait was
-		// denied, try to reap the same child without blocking or signalling.
-		if t.cmd.ProcessState == nil && !errors.Is(err, syscall.ECHILD) {
-			_ = waitChild(pid, unix.WNOHANG)
-		}
 		group = inspectGroup(pid)
 		if group != groupGone && !t.status.StopFailed {
 			// Group delivery and exit are asynchronous. Allow a brief

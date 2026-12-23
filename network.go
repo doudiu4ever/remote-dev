@@ -33,8 +33,8 @@ type hub struct {
 }
 
 func (h *hub) close() {
-	h.cancel()
 	h.r.shutdown()
+	h.cancel()
 	if h.admin != nil {
 		h.admin.Close()
 	}
@@ -213,11 +213,20 @@ func (h *hub) maintain(p *peer) {
 	retry := time.Second
 	for {
 		delay := interval
-		d := h.r.snapshot(p.base.Host)
-		if time.Now().Unix() >= d.Expires {
-			p.cancel()
+		// Removal takes the peer out of the registry before sending the
+		// final revocation. Only its retirement path may then close it.
+		h.r.mu.RLock()
+		if h.r.peers[p.base.Host] != p {
+			h.r.mu.RUnlock()
 			return
 		}
+		d := h.r.devices[p.base.Host]
+		if time.Now().Unix() >= d.Expires {
+			p.cancel()
+			h.r.mu.RUnlock()
+			return
+		}
+		h.r.mu.RUnlock()
 		// Leave at least half a short certificate lifetime for renewal and
 		// reconnection. Long certificates retain the quarter-life policy.
 		margin := max(h.ca.Life/4, min(time.Minute, h.ca.Life/2))

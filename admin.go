@@ -193,7 +193,7 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 		}
 		d, err = newSSH(host, *req.SSH, roots)
 		if err == nil {
-			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, true, ask, req.progress)
+			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, req.Open.Offline, true, ask, req.progress)
 			if err != nil && r.snapshot(host).ID != d.ID {
 				os.Remove(h.hostKeys(d))
 			}
@@ -206,7 +206,7 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 			if r.hasSession(host) {
 				return out, errors.New("SSH session already open")
 			}
-			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, false, ask, nil)
+			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, req.Open.Offline, false, ask, nil)
 		} else {
 			s, err = h.open(req.Open)
 		}
@@ -457,6 +457,7 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 		}
 		if sub == "open" || sub == "add" {
 			fs.BoolVar(&write, "writable", false, "allow file edits for this session")
+			fs.DurationVar(&req.Open.Offline, "offline", 0, "retention for disconnected terminals and kept commands (default 30m)")
 			fs.BoolVar(&execute, "exec", false, "allow editing and full Worker account commands for this session")
 		}
 		if sub == "roots" {
@@ -505,8 +506,11 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 	// Even an explicit zero value requests a connection update. Never let
 	// incomplete settings fall through to replacing the default projects.
 	var empty string
+	var retentionSpecified bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "offline":
+			retentionSpecified = true
 		case "port", "password":
 			req.SSH = &ssh
 		case "ssh", "ip", "user", "identity":
@@ -530,6 +534,9 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 			return err
 		}
 		*p = v
+	}
+	if retentionSpecified && (!execute || req.Open.Offline < time.Second) {
+		return errors.New("--offline needs --exec and a duration of at least 1s")
 	}
 	if write && execute {
 		return errors.New("use either --writable or --exec")

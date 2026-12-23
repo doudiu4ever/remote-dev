@@ -307,15 +307,13 @@ func (h *hub) modify(host, op string, roots workspace.Specs) error {
 		return err
 	}
 	if op == "remove" || op == "revoke" {
+		delete(r.closedScopes, d.ID)
 		if cancel, ok := h.busy.Load(host); ok {
 			cancel.(context.CancelFunc)()
 		}
+		r.retireLocked(host)
 		if s := r.byHost[host]; s != nil {
 			r.finishLocked(s, "closed")
-		}
-		if p := r.peers[host]; p != nil {
-			delete(r.peers, host)
-			p.cancel()
 		}
 		if op == "remove" && d.SSH != nil {
 			if removeErr := os.Remove(h.hostKeys(d)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {

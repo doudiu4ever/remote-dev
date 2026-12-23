@@ -168,6 +168,7 @@ func developmentCLI(ctx context.Context, op string, args []string) error {
 		})
 		switch op {
 		case "exec":
+			fs.BoolVar(&cmd.Keep, "keep", false, "keep command across temporary network outages")
 			fs.StringVar(&cmd.Cwd, "cwd", ".", "project-relative working directory")
 			fs.DurationVar(&yield, "yield-time", 10*time.Second, "wait for completion, up to 60s")
 			fs.DurationVar(&timeout, "timeout", 0, "maximum runtime, zero unlimited")
@@ -310,15 +311,10 @@ func developmentCLI(ctx context.Context, op string, args []string) error {
 		}
 		return err
 	}
-	// A closed output pipe must not exit the CLI before it can tell the
-	// caller which receipt to inspect for an already accepted operation.
-	brokenPipe := make(chan os.Signal, 1)
-	signal.Notify(brokenPipe, syscall.SIGPIPE)
-	defer signal.Stop(brokenPipe)
-	if err = json.NewEncoder(os.Stdout).Encode(out); err != nil {
-		if op != "task" && op != "receipt" {
-			return fmt.Errorf("result output failed for op_id=%s (%w), do not repeat, reuse the same --dir or REMOTE_DEV_DIR with remote-dev receipt --host %s --root %s --op-id %s", id, err, host, alias, id)
-		}
+	if op == "task" || op == "receipt" {
+		id = ""
+	}
+	if err := emitDevelopment(out, id); err != nil {
 		if name == "cancel" {
 			return fmt.Errorf("result output failed for task_id=%s (%w), check task status", q.ID, err)
 		}
@@ -328,4 +324,17 @@ func developmentCLI(ctx context.Context, op string, args []string) error {
 		return errors.New("partial edit; inspect per-file states")
 	}
 	return nil
+}
+
+func emitDevelopment(out devReply, id string) error {
+	// A closed output pipe must not exit the CLI before it can tell the
+	// caller which receipt to inspect for an already accepted operation.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
+	err := json.NewEncoder(os.Stdout).Encode(out)
+	if err != nil && id != "" {
+		return fmt.Errorf("result output failed for op_id=%s (%w), do not repeat, reuse the same --dir or REMOTE_DEV_DIR with remote-dev receipt --host %s --root %s --op-id %s", id, err, out.Host, out.Root, id)
+	}
+	return err
 }
