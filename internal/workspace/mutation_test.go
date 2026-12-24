@@ -339,3 +339,30 @@ func TestParentReplacementBeforePublication(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishNewProtectsConcurrentCreation(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, name := range []string{"candidate", "late"} {
+		if err := root.WriteFile(name, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := PublishNew(t.Context(), root, "candidate", "late"); !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"candidate", "late"} {
+		if data, err := root.ReadFile(name); err != nil || string(data) != name {
+			t.Fatal(name, err)
+		}
+	}
+	if err := PublishNew(t.Context(), root, "candidate", "ready"); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := root.ReadFile("ready"); err != nil || string(data) != "candidate" {
+		t.Fatal(err)
+	}
+}

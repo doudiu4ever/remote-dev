@@ -51,10 +51,12 @@ $(ARCHES): check-outputs
 package: build
 	bash scripts/package.sh "$$OUT" "dist/remote-dev-v$$PACKAGE_VERSION-linux.bin"
 
+# Go shares one timeout across all three runs of each package.
+# The checkpoint tests still enforce the Worker's six-second deadline.
 test:
 	$(GO) mod verify
 	$(GO) vet ./...
-	$(GO) test -race -count=3 -timeout=2m ./...
+	$(GO) test -race -count=3 -timeout=4m ./...
 
 test-nat:
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \

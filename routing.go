@@ -22,7 +22,7 @@ import (
 
 const maxFrame = 64 << 10
 
-var version = "0.7.0"
+var version = "0.8.0"
 
 const toolTimeout = 8 * time.Second
 
@@ -143,6 +143,8 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 	workerTool(s, w, "read_file", new(workspace.Reader).ReadFile)
 	workerTool(s, w, "list_dir", w.pages.ListDir)
 	workerTool(s, w, "search_code", w.pages.Search)
+	workerTool(s, w, "project_instructions", workspace.Instructions)
+	registerGitWorker(s, w)
 	registerWorkerDevelopment(s, w)
 	mcp.AddTool(s, &mcp.Tool{Name: "revoke_keeper", Description: "Stop a previously closed recovery scope on this device."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, prev recovery) (*mcp.CallToolResult, ack, error) {
@@ -512,14 +514,19 @@ func invoke[T any](ctx context.Context, c *mcp.ClientSession, tool string, param
 // A tool rejection is a confirmed response, distinct from a lost RPC reply.
 type toolRejection struct{ error }
 
+// Apply the transport budget after adding any fixed routing fields.
+func callWithinFrame(ctx context.Context, c *mcp.ClientSession, tool string, params any) (*mcp.CallToolResult, error) {
+	if workspace.EncodedSize(params) > maxFrame-1024 {
+		return nil, workspace.ErrTooLarge
+	}
+	return c.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: params})
+}
+
 func invokeWithin[T any](ctx context.Context, c *mcp.ClientSession, tool string, params any, wait time.Duration) (T, error) {
 	var out T
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	if workspace.EncodedSize(params) > maxFrame-1024 {
-		return out, workspace.ErrTooLarge
-	}
-	res, err := c.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: params})
+	res, err := callWithinFrame(ctx, c, tool, params)
 	if err != nil {
 		return out, err
 	}
@@ -651,6 +658,8 @@ func (r *registry) gateway() *mcp.Server {
 			return nil, l.status, nil
 		})
 	r.workspaceTools(s)
+	r.guideTool(s)
+	r.gitTools(s)
 	r.developmentTools(s)
 	return s
 }

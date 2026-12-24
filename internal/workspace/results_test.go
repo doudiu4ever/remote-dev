@@ -72,3 +72,16 @@ func TestRangeCursorResponse(t *testing.T) {
 		t.Fatal("accepted malformed cursor")
 	}
 }
+
+func TestHashedReadRequiresHardLinks(t *testing.T) {
+	decode := ResultDecoder[ReadInput, FileChunk]()
+	body := `{"encoding":"utf-8","content":"a","offset":0,"sha256":"` + Hash([]byte("a")) + `"`
+	for _, extra := range []string{"", `,"hard_links":0`, `,"hard_links":null`} {
+		if _, err := decode([]byte(body+extra+"}"), ReadInput{WithHash: true}); err == nil {
+			t.Errorf("accepted missing count %s", extra)
+		}
+	}
+	if out, err := decode([]byte(body+`,"hard_links":1}`), ReadInput{WithHash: true}); err != nil || out.HardLinks != 1 {
+		t.Fatal(out, err)
+	}
+}

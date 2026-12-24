@@ -406,3 +406,81 @@ func TestWorkerExecutableAccess(t *testing.T) {
 		}
 	}
 }
+
+func TestPackageRollback(t *testing.T) {
+	for _, test := range []string{"invalid destination", "failed rename"} {
+		t.Run(test, func(t *testing.T) {
+			dir := t.TempDir()
+			writeDualRelease(t, dir)
+			out := filepath.Join(dir, "installer.bin")
+			archive := filepath.Join(dir, "installer.tar.gz")
+			for _, file := range []string{archive, archive + ".sha256", out} {
+				if file == out && test == "invalid destination" {
+					if err := os.Mkdir(out, 0700); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(file, []byte("previous"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test == "failed rename" {
+				mv, err := exec.LookPath("mv")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("SYSTEM_MV", mv)
+				script := "#!/bin/sh\n" + `case "$3" in */installer) echo "rename refused" >&2; exit 1;; esac
+exec "$SYSTEM_MV" "$@"
+`
+				if err = os.WriteFile(filepath.Join(dir, "mv"), []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", "scripts/package.sh", dir, out)
+			msg, err := cmd.CombinedOutput()
+			if err == nil || !(strings.Contains(string(msg), "rename refused") || strings.Contains(string(msg), "invalid package destination")) {
+				t.Fatalf("unexpected result %s %v", msg, err)
+			}
+			for _, file := range []string{archive, archive + ".sha256", out} {
+				if file == out && test == "invalid destination" {
+					continue
+				}
+				if got, e := os.ReadFile(file); e != nil || string(got) != "previous" {
+					t.Fatal("lost old release", file, e)
+				}
+			}
+		})
+	}
+}
+
+func TestPackageHoldsPublicationLock(t *testing.T) {
+	dir := t.TempDir()
+	writeDualRelease(t, dir)
+	out := filepath.Join(dir, "installer.bin")
+	if err := os.WriteFile(out, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A different open descriptor must be unable to lock the destination,
+	// both while backing up the previous release and at each rename.
+	for _, name := range []string{"ln", "mv"} {
+		tool, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("REAL_"+name, tool)
+		script := `#!/bin/sh
+flock -n -E 59 "$DESTINATION" true
+[ "$?" = 59 ] || { echo "unlocked publication" >&2; exit 1; }
+exec "$REAL_` + name + `" "$@"
+`
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DESTINATION", dir)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	if msg, err := exec.CommandContext(t.Context(), "bash", "scripts/package.sh", dir, out).CombinedOutput(); err != nil {
+		t.Fatal(string(msg), err)
+	}
+}

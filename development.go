@@ -20,6 +20,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"remote-dev/internal/checkpoint"
 	"remote-dev/internal/jobs"
 	"remote-dev/internal/workspace"
 )
@@ -33,6 +34,7 @@ type development struct {
 	cancel    context.CancelFunc
 	tasks     jobs.Manager
 	edits     chan struct{}
+	patches   checkpoint.Pages
 	uploads   map[string]*transfer
 	ops       sync.Mutex // pending IDs, completed receipts and upload map changes
 	receipts  []receipt
@@ -81,6 +83,7 @@ func (d *development) release() {
 		u.close()
 	}
 	d.uploads = nil
+	d.patches.Reset()
 	d.receipts = nil
 }
 

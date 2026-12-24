@@ -101,6 +101,18 @@ func expose[I any](s *mcp.Server, name, desc string, read bool, fn func(context.
 		}}
 	}
 	t.InputSchema = schema
+	// The terminal union is large and only two endpoints can return it.
+	// Keep tools/list within the same frame as other MCP messages.
+	if name != "terminal" && name != "operation_status" {
+		output, err := jsonschema.For[devReply](nil)
+		if err != nil {
+			panic(err)
+		}
+		fields := output.Properties["data"].Properties
+		delete(fields, "terminal")
+		delete(fields, "terminals")
+		t.OutputSchema = output
+	}
 	mcp.AddTool(s, t, func(ctx context.Context, req *mcp.CallToolRequest, in I) (*mcp.CallToolResult, devReply, error) {
 		if !validJSONText(req.Params.Arguments) {
 			return nil, devReply{}, workspace.ErrEdit

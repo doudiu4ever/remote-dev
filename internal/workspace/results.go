@@ -98,7 +98,7 @@ func (out SearchPage) valid(in SearchInput) bool {
 }
 
 func (out FileChunk) valid(in ReadInput) bool {
-	if in.WithHash && !IsHash(out.SHA256) || !in.WithHash && out.SHA256 != "" {
+	if in.WithHash && (!IsHash(out.SHA256) || out.HardLinks == 0) || !in.WithHash && (out.SHA256 != "" || out.HardLinks != 0) {
 		return false
 	}
 	if out.Offset < 0 || out.NextOffset < 0 || in.StartLine <= 1 && out.Offset != in.Offset {

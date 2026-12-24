@@ -15,7 +15,7 @@
 | 0.5 | 登记、部署、配对、换证、自动重连和升级 | [已完成](device-management.md)，14 条暂缓维持原状 |
 | 0.6 | 文件编辑、独立命令、异步任务和真实开发验证 | [已完成](remote-development.md)，2 条暂缓待确认 |
 | 0.7 | 持续 Shell、多终端、PTY、交互输入和断网后任务恢复 | [已完成](terminals.md) |
-| 0.8 | Git 检查点、show_changes、项目规范与 Skill、Agent 适配 | 规划 |
+| 0.8 | Git 检查点、show_changes、项目规范与 Skill、Agent 适配 | [已完成](checkpoints.md) |
 | 0.9 | 公网 NAT、长期运行、多发行版、多机及业务项目验证 | 规划 |
 | 1.0 | 安装升级、运维文档、插件分发与发布验收 | 规划 |
 

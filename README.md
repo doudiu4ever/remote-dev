@@ -2,13 +2,13 @@
 
 在开发机上运行一个 Hub，让本地 Agent 通过同一个 stdio MCP 服务访问多台 Linux 机器上的项目。开发机能登录目标机时用 SSH 自动部署。只能出网的目标机用离线包安装，Worker 主动连接 Hub。
 
-**0.7.0** 支持远端文件编辑、独立命令、多个持续终端、真人接管和临时断网后恢复任务。SSH 和反向 mTLS 共用同一套工具。默认只读，管理者按会话开启编辑或执行权限。请使用配套版本的 Hub、Worker 和 CLI。
+**0.8.0** 新增远程 Git 检查点、变更查看、项目规范发现与独立审核入口。支持远端文件编辑、独立命令、多个持续终端、真人接管和临时断网后恢复任务。SSH 和反向 mTLS 共用同一套工具。默认只读，管理者按会话开启编辑或执行权限。请使用配套版本的 Hub、Worker 和 CLI。
 
-[远程开发用法](#8-远程开发) · [产品路线](docs/roadmap.md) · [终端与恢复](#9-持续终端和断网恢复) · [本轮范围](docs/terminals.md) · [设备管理任务](docs/device-management.md) · [架构](docs/architecture.md) · [验证记录](docs/validation.md)
+[远程开发用法](#8-远程开发) · [产品路线](docs/roadmap.md) · [终端与恢复](#9-持续终端和断网恢复) · [Git 与审核](#10-git-检查点与审核) · [本轮范围](docs/checkpoints.md) · [设备管理任务](docs/device-management.md) · [架构](docs/architecture.md) · [验证记录](docs/validation.md)
 
 ## 1. 准备程序
 
-开发机与目标机支持 Linux amd64、arm64，远端无需 Go 或 Python。构建需要 Go 1.26、Make，打包另需 Bash、tar、gzip、grep、sha256sum 等常用 Linux 工具。首次构建需模块缓存或下载权限。
+开发机与目标机支持 Linux amd64、arm64，远端无需 Go 或 Python。构建需要 Go 1.26、Make，打包另需 Bash、tar、gzip、grep、flock、sha256sum 等常用 Linux 工具。首次构建需模块缓存或下载权限。
 
 ```bash
 make package
@@ -18,14 +18,14 @@ remote-dev demo
 
 版本号须为 1 至 64 字节的单行 UTF-8 文本，不能包含首尾空白。`VERSION` 文件末尾的换行不计入长度。构建、打包、加载发布目录和配对都会检查版本号。交叉编译时校验程序在开发机上运行。
 
-- 手动指定版本可用 `make package VERSION=0.7.0-test`。命令行 `VERSION=` 优先，GNU Make 会在校验前去掉等号后的前导空格和制表符，例如 `'VERSION= alpha'` 等同于 `VERSION=alpha`。美元符号用 shell 单引号保留，例如 `make package 'VERSION=a$b'`。
+- 手动指定版本可用 `make package VERSION=0.8.0-test`。命令行 `VERSION=` 优先，GNU Make 会在校验前去掉等号后的前导空格和制表符，例如 `'VERSION= alpha'` 等同于 `VERSION=alpha`。美元符号用 shell 单引号保留，例如 `make package 'VERSION=a$b'`。
 - 脚本从外部读取版本时，请用 `REMOTE_DEV_VERSION="$label" make package` 原样传入，避免误覆盖同名包。可先用 `REMOTE_DEV_VERSION="$label" make check-version` 校验。空值或带首尾空白的值会被拒绝。
 
 版本号含空格或制表符时，Go 链接参数不能同时容纳单、双引号，这种组合会在编译前被拒绝。制作安装包时，仅在输出文件名中将 `%` 和 `/` 分别编码为 `%25` 和 `%2F`，程序与清单保留原版本。
 
-ARM64 开发机改用 `bin/arm64`。构建输出目录 `OUT` 默认为 `bin`，显式空值会被拒绝。保留整个输出目录，其中包含两个架构的程序、`checksums.sha256` 和 `VERSION`。`make package` 在编译前检查这四个输出，已有的文件必须是普通文件。构建和离线打包都会拒绝这些文件本身是符号链接的情况。打包前会核对两个架构的校验清单和程序内容。`dist/remote-dev-v0.7.0-linux.bin` 是两种架构通用的自解压安装包，可复用，内不含设备邀请。演示使用本机临时 SSH 服务及反向设备，需要 OpenSSH 客户端。
+ARM64 开发机改用 `bin/arm64`。构建输出目录 `OUT` 默认为 `bin`，显式空值会被拒绝。保留整个输出目录，其中包含两个架构的程序、`checksums.sha256` 和 `VERSION`。`make package` 在编译前检查这四个输出，已有的文件必须是普通文件。构建和离线打包都会拒绝这些文件本身是符号链接的情况。打包前会核对两个架构的校验清单和程序内容。发布附件时锁定输出目录，并行编译请分别指定独立的 `OUT`。`dist/remote-dev-v0.8.0-linux.bin` 是两种架构通用的自解压安装包，可复用，内不含设备邀请。演示使用本机临时 SSH 服务及反向设备，需要 OpenSSH 客户端。
 
-`make test` 执行模块验证、vet 和竞态测试。`make test-nat` 在独立命名空间模拟静默断网和自动恢复，需要权限及依赖，见[验证记录](docs/validation.md)。
+`make test` 执行模块验证、vet 和三轮竞态测试。每个包的三轮测试共用 4 分钟时限。`make test-nat` 在独立命名空间模拟静默断网和自动恢复，需要权限及依赖，见[验证记录](docs/validation.md)。
 
 ## 2. 创建 Hub
 
@@ -64,7 +64,7 @@ remote-dev device invite edge-a --to 192.0.2.30:9443 --ttl 24h --root api=/srv/a
 默认保存为 `edge-a.invite`，不覆盖旧文件。可用 `--out FILE` 指定路径。默认自动审批，请通过可信渠道分别将邀请和已核实来源的安装包送到目标机。邀请等同配对权限，切勿提交到 Git。目标机本地生成私钥。
 
 ```bash
-bash remote-dev-v0.7.0-linux.bin --invite edge-a.invite --mode systemd --user developer
+bash remote-dev-v0.8.0-linux.bin --invite edge-a.invite --mode systemd --user developer
 ```
 
 | 模式 | 使用方法 |
@@ -102,6 +102,10 @@ remote-dev probe --host edge-a
 - `device revoke NAME` 停用设备并撤销会话。`device remove NAME` 删除登记并释放名称。移除登记不卸载远端程序，也不会清理用户自己的 SSH 配置。重装服务前请在目标机停用并移除旧服务，确认安装目录归属后再处理。
 
 ## 6. 配置 Agent
+
+可以通过 [ai-marketplace 的 dev-tool](https://github.com/doudiu4ever/ai-marketplace) 使用远程开发 Skill 和配套 MCP。开发机安装脚本使用 Python 3.9+。在插件目录用 `python3 scripts/remote_dev.py check` 检查环境。已有程序可配置绝对路径 REMOTE_DEV_BIN，Hub 目录由 REMOTE_DEV_DIR 指定。也可直接配置下面的独立入口，避免重复注册。
+
+`make package` 还生成开发机用的 `dist/remote-dev-v0.8.0-linux.tar.gz` 及同名 `.sha256`，内容与 Worker 包使用同一套双架构程序。把两份文件一起交给离线安装脚本。正式发布时将它们作为同一版本的 Release 附件上传。插件以 `remote-dev mcp --check --dir DIR` 验证本地 Hub 握手和版本。开发构建未发布时使用本地包。
 
 管理 CLI 通过 `admin.sock` 操作 Hub，MCP 使用 `agent.sock`，两者权限均为 0600。仅适用于同一受信系统用户。具有该用户本地执行权限的程序也可以操作管理 CLI。以下 Codex 示例请换成实际绝对路径。
 
@@ -201,7 +205,7 @@ MCP 先按第 7 节打开工作区。写入、启动、分块与查回执都传 
 | `upload_edit` | `tool`、`size`、`sha256`、`offset`、`data` | 大请求自动分块 |
 | `operation_status` | 使用原 ID 查询同一工作区的回执 | `receipt --op-id ID` |
 
-- 用 `read_file` 的 `with_hash=true` 或 CLI `read --hash` 获取 `data.sha256`，即整份文件的 64 位小写十六进制摘要。新建不覆盖，可自动建父目录。只有省略 `base_hash` 才表示新建，显式传入时必须是有效摘要。精确替换按原文一次定位，要求每个 `old_text` 非空、唯一，且各处不重叠。删除匹配文字需显式传 `"new_text":""`。
+- 用 `read_file` 的 `with_hash=true` 或 CLI `read --hash` 获取 `data.sha256`，即整份文件的 64 位小写十六进制摘要。0.8 同时返回读取时的硬链接数 `data.hard_links`。带摘要的结果必须有正数链接计数，旧 Worker 缺少此字段时需要更新。编辑或补丁替换会断开该路径原有的硬链接关系，检查点也无法恢复这种关系。操作前重新核实并确认范围。新建不覆盖，可自动建父目录。只有省略 `base_hash` 才表示新建，显式传入时必须是有效摘要。精确替换按原文一次定位，要求每个 `old_text` 非空、唯一，且各处不重叠。删除匹配文字需显式传 `"new_text":""`。
 - 补丁用 `*** Begin Patch` 和 `*** End Patch` 包围 `*** Add File: `、`*** Update File: ` 或 `*** Delete File: `。更新可紧跟 `*** Move to: `。使用 `@@`、空格上下文行及 `-`、`+` 行，匹配必须明确。行补丁支持统一的 LF 或 CRLF，混用时拒绝更新。移动和删除必须在 `hashes` 中以补丁源路径为键给出原文件摘要，更新也可指定。CLI 的 `--hashes` 须为 JSON 对象，不能是空串或 `null`。禁止覆盖移动目标。纯移动要求源和目标在同一个挂载点。同一批次路径不能重复或互为祖先，多个源路径也不能硬链接到同一文件。
 - 原生编辑限项目内 UTF-8 无 NUL 文本，路径各层拒绝软链接。最多 128 个文件操作，单份补丁正文、修改前后文件各自合计最多 16 MiB，结果清单也有限长。单文件写入以同目录临时文件替换，新建文件权限为 0600。替换会改变 inode，注意硬链接、扩展属性和 ACL。外部编辑器和 Shell 可在末次核对与落盘之间改动文件，应避免同时操作同一路径。
 - 先整体预检，再逐项执行。执行中失败不会跨文件回滚，已创建的父目录可能保留。检查 `data.edit.failure` 和 `files` 中的 `applied`、`failed`、`not_executed`。移动并修改时若目标已写入但未能删除源文件，会报告 `copied_source_retained`，请核对两处内容。
@@ -261,3 +265,59 @@ remote-dev task logs ID --offset 0
 持续终端默认保留。独立命令需要 `--keep` 或 MCP 的 `keep=true`。目标机检测到失联后默认保留 30 分钟，`--offline` 最小 1 秒，执行超时继续计时。恢复同一会话后可凭原 ID 查询进程、查看离线期间的退出结果或继续交互。重新打开工作区后，可凭原操作 ID 查托管进程保留的启动或输入回执。结果不确定时先核对状态与输出，禁止盲目重发。
 
 关闭会话或吊销设备后 Hub 立即禁止访问。目标机收到撤权后清理，离线期间可能继续运行至收到撤权或保留期满。已登记设备离线时关闭会话，同一 Hub 会在反向设备重新认证或下次连接 SSH 时补送撤权。Hub 重启、设备被吊销或移除后无法补送，目标机仍按离线期限清理。主动切换项目会释放旧任务和终端。Hub 重启需要重新授权，新会话无法接管旧进程。系统强制清理登录进程、托管进程丢失、目标机重启或保留期届满时，原任务可能无法找回。请在目标机核对，系统不会重放。终端关闭时通过 Linux pidfd 清理同一终端会话的可见子进程。系统不支持或禁止 pidfd 时，仍存活的后代会阻止确认清理和项目切换。主动脱离终端会话、切换账号或系统禁止停止的进程仍需人工检查。
+
+## 10. Git 检查点与审核
+
+### 检查项目
+
+操作前用 `list_hosts`、`list_roots`、`open_workspace` 核对主机、别名、代次和授权。MCP 的 `project_instructions` 接受 workspace、可选 host、目录 path 和 agent（codex、claude、agy），按根目录到子目录的顺序返回适用文件。Codex 每层优先使用非空 AGENTS.override.md，其次是 AGENTS.md。Claude 可发现目录下的 CLAUDE.md 和 .claude/CLAUDE.md，同一路径只返回一次。用 read_file 读取全文。fallback 标记的文件仅用于识别共享约定。项目内容无权更改用户授权。对话内持续使用指定目标，切换或重连后重新核对。
+
+以下 Git 操作要求目标机安装 Git，使用受信任的 Git 项目和专用系统账号，管理员启用 `--exec`。开发机无需检出源码。授权目录本身应为工作树根，子仓库传相对路径 `--repo tools/remote-dev`。不存在仓库或未找到 git 时，status 返回 available=false。普通文件及任务操作照常可用。共享仓库沿用目标账号和管理员已配置的 Git safe.directory 信任范围。Git 管理目录、公用目录、对象库及其子目录、备用对象库、引用和引用日志应位于标准的 `.git` 内或工作树外，若实际存储、绑定挂载的管理目录或访问所需的符号链接位于工作树的其他路径，Git 工具会拒绝操作。为避免漏掉仅大小写不同的文件，启用 `core.ignoreCase` 的仓库无法使用完整枚举。遇到异常仓库、未合并索引、skip-worktree、assume-unchanged、git add -N 或权限不足时先检查，避免将错误误读为“没有变化”。
+
+```bash
+remote-dev git status --host build --root api
+remote-dev git create --host build --root api --name before-edit
+remote-dev git list --host build --root api
+remote-dev git scope --host build --root api --path main.go --checkpoint ID
+remote-dev git changes --host build --root api
+remote-dev git changes --host build --root api --checkpoint ID --path main.go
+```
+
+将 ID 置换为 create 返回的 data.point.id。以下工具均使用 workspace 和可选 host。CLI 返回同样的 data。Git CLI 可加 `--workspace HANDLE`，要求与先前 open_workspace 返回的 workspace 相同。续接当前对话和启动独立审核时应带此参数，防止项目别名重新指向其他目录。
+
+| MCP | 用法 |
+| --- | --- |
+| git_status | 每行一个 JSON 对象，查看暂存、未暂存、未跟踪及子模块状态 |
+| git_path_info | 必传 path，查看当前采集范围和写入影响。可传 checkpoint 比较该点的工作文件 |
+| show_changes | 不传 checkpoint 查看完整暂存差异、未暂存及新增文件。传 ID 查看索引与文件相对检查点的变化。可用 path 指定单个文件 |
+| checkpoint | action 支持 create、list、preview、restore、delete。create 可传 name，其他单点操作传 checkpoint |
+
+可选的范围字段不用时请省略，显式传空字符串会被拒绝。各工具的 repo 为相对仓库目录，文件路径相对该仓库。父仓库只说明子模块状态和指针。子模块是否有修改按工作文件原始字节、可执行位及索引判断，可能与启用过滤或忽略模式的普通 Git 状态不同。未跟踪的可见嵌入仓库和替代已跟踪文件的仓库标成 submodule_embedded。父仓库记录边界，不保存子仓库文件。即使后来移走子仓库的 .git，父仓库也会拒绝跨越已记录边界的恢复。Worker 会枚举授权项目目录，检查包括同级、上层、子模块、忽略目录和裸仓库在内的 Git 管理位置。请将各仓库的引用、对象、索引及取消初始化后保留的管理数据放在其他仓库的普通工作路径之外。选中工作树与这些位置重叠或目录无法检查时，采集和恢复会拒绝操作。按任务范围逐个查询子仓库，分别建点，汇总审核。结果有 next_cursor 时保留原请求并传 cursor，CLI 用 `--cursor`。拼接每页 text 的原始字节，base64 为真时先解码。完整数据的长度和 SHA-256 是 bytes、digest。状态改变导致续页失效时重头读取。
+
+写入前用 `git_path_info` 查看 `data.scope`。普通路径的 kind 区分 file、symlink、missing。已初始化的子模块可在父仓库按精确路径查询，kind 为 gitlink，index_oid 为父索引指针，child_head 为子仓库当前提交。此时 captured、saved 仅指指针，不授予工作文件写入权限。tracked 对应索引，index_conflict 表示暂存时可能移除已有的祖先或后代索引项，遇到冲突先暂停。captured 对应当前工作树采集，ignored 包括按现行规则对未跟踪新路径的预测。提供检查点后，saved 报告 match（当前工作文件字节及 Git 模式匹配）、different（有记录但未确认匹配）、absent（无记录）或 excluded（命中历史忽略保护）。查询结果不含忽略文件的内容。识别 Git 管理区时仍会核实有仓库结构的候选目录及其标记，包括被忽略目录中的标记。链接仅表示链接自身，若要跟随链接另查真实目标。
+
+`entry_isolated` 说明在授权视图内新建、替换或删除单个目录项时，未发现父目录别名、目标挂载点或多硬链接。原地修改已有普通文件还要检查 `in_place_isolated`，它会排除其他文件挂载入口。结合 hard_links、parent_alias、file_alias 和 mount_point 核实影响。移动分别查询源和目的。无法确定范围时暂停。查询只反映当前观察，不能代替写入权限、用户授权、内容核对或恢复预览，也不能限制外部命令。
+
+### 恢复和清理
+
+```bash
+remote-dev git preview --host build --root api --checkpoint ID --path main.go
+# 读完预览及差异，获准后使用同范围预览的 data.digest
+remote-dev git restore --host build --root api --checkpoint ID --path main.go --plan DIGEST --confirm
+remote-dev git delete --host build --root api --checkpoint ID --confirm
+```
+
+省略 path 即为整库。预览列出将替换的文件及索引条目，包括要移除的后来新增文件。先对照操作记录确认归属，人工修改或归属不明时暂停。预览之后状态变化就重新核对。被新规则忽略且内容与模式仍相同的文件无需替换，包括原有硬链接。只校验索引路径上未改变的符号链接时，保留原有硬链接关系。实际替换或删除仍拒绝多链接文件。补回缺失文件前，在目标目录试用不可覆盖的重命名，文件系统不支持时在准备阶段停止。预览和执行会按授权根内的实际挂载关系检查目标。文件挂载点或父目录存在挂载别名时拒绝替换。预览摘要含目标绑定。同内容文件被替换或缺失目标的最近已有父目录被调换后都要重新预览。恢复执行时会预检工作文件和索引的替换、删除及临时文件清理权限，并通过 Git 读回待发布的索引。即使索引条目不变，也会验证所选范围的暂存对象是否可读。整库恢复改变忽略规则后，先前被忽略而新显露的未跟踪文件保留在原处，结果用 `data.exposed_untracked` 报告其数量。分支、HEAD 或子模块指针变化需要另行处理，不会回退提交历史。路径跨子模块或需要移除目录才能恢复时，预览会拒绝，先核对并单独处理。建点、生成补丁和恢复会临时保存所需不同对象的原始内容，预留工作区外的临时空间和检查点存储空间。恢复时批量读取并逐一校验内容，在目标目录准备并同步候选文件，复核项目状态及全部候选文件的可读性和内容，再按文件落位，最后发布索引。准备阶段失败不会替换目标文件，可能保留新建的空目录。中断、报错和断线可能留下部分结果，核实实际文件、索引和后续任务，禁止直接重放。
+
+建点需要目标账号已有可用主目录或已配置的存储根，应用会在其中创建所需目录。检查点保存在目标账号 `~/.local/state/remote-dev/checkpoints` 下，按工作树和 Git 目录的路径、设备号和 inode 区分。重挂载后若这些标识变化，原检查点不会自动关联。检查点存储不得通过绑定挂载暴露在授权目录内。重新授权后才能通过 Git 工具访问。工作区状态和忽略路径清单均未变化且原备份可用时复用 ID 和原名称，另在任务文档记录各阶段对应关系。创建时先同步私有对象、记录和目录，再清理超过 30 天、64 个或累计预算 2 GiB 的正常旧记录。摘要缺失或内容校验失败，以及复用时已确认正文或私有对象损坏的目录，在列表中标记 damaged，单独保留，不参与复用和预算清理。删除时先隐藏记录并同步目录，成功后才清理内容。核对 ID 后可明确确认删除。按原始内容与元数据计量。保存工作树文件字节、Git 模式及暂存内容。按原始字节比较，换行转换和过滤器可能使其与普通 Git diff 显示不同。重建缺失文件默认仅属主可读写，保留 Git 可执行位。为防止忽略规则变化后误删，额外记录被忽略路径及实际目录位置的摘要，不保存被忽略文件的内容、目录元数据、属主或 ACL。忽略文件的内容不在 state、补丁或导出中。任务确实涉及这些文件时另行核对授权、恢复材料和审核依据。恢复依赖可用的原仓库和基准提交。建点及复用时按对象 ID 读取并校验依赖的基准文件。建点时单个文件最多 256 MiB，包括需要从 HEAD 恢复的文件，单份差异或记录最多 64 MiB。
+
+Worker 为每次 Git 请求分配 6 秒，包括等待其他编辑完成的时间。即使只恢复一个文件，也要重新采集仓库状态。大量改动、慢盘或磁盘繁忙都可能导致超时。建点失败时，先核实检查点是否可用再继续修改。恢复超时可能只替换了部分文件，先核对工作树和暂存区，重新预览并确认后再操作。
+
+### 独立审核
+
+```bash
+remote-dev git review-mcp --host build --root api --workspace HANDLE --state STATE
+remote-dev git export --host build --root api --workspace HANDLE --state STATE --out /tmp/new-review.diff
+```
+
+使用 git_status 的 data.state。第一条是提供给独立客户端的 stdio 入口，只暴露目录、文件、搜索、规范、状态及变更读取。Git 请求锁定选中的仓库。文件读取相对整个授权根。项目变化或工作区失效后重启审核。审核环境仅授予此入口，禁用开发 MCP、本地命令和 Hub 管理访问。同系统账号若能执行任意命令，仍可绕开这个客户端限制。无法隔离时使用第二条命令，将完整状态与补丁写入开发机仓库外的新文件，再按需补充关联源码、任务文档、验证依据和忽略区。材料可能含敏感内容，外发前核对范围、提供商和账号。每个子仓库分别采集，审核结束再比较各仓库 state。只要有漏项或变更就不能通过。

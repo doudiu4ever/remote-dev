@@ -409,6 +409,62 @@ func canRemove(fd int, file *unix.Stat_t) error {
 	return ErrAccess
 }
 
+// CheckStagingParent verifies that a candidate can be created and removed.
+// An append-only directory may allow the creation but forbid cleanup.
+func CheckStagingParent(ctx context.Context, root *os.Root, name string) error {
+	if err := projectPath(name); err != nil {
+		return err
+	}
+	fd, _, err := walkParent(ctx, root, name, false, true)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return writableParent(fd)
+}
+
+// PublishNew renames a staged sibling without replacing an entry that
+// appeared after preflight. Resolve the shared parent only once.
+func PublishNew(ctx context.Context, root *os.Root, staged, target string) error {
+	if projectPath(staged) != nil || projectPath(target) != nil || path.Dir(staged) != path.Dir(target) || staged == "." || target == "." {
+		return errPath
+	}
+	fd, err := parentFD(ctx, root, target, false)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.Renameat2(fd, path.Base(staged), fd, path.Base(target), unix.RENAME_NOREPLACE)
+}
+
+// CheckRemoval preflights deleting or replacing an existing relative path
+// without opening its contents. The actual unlink or rename rechecks access.
+func CheckRemoval(ctx context.Context, root *os.Root, name string) error {
+	if err := projectPath(name); err != nil {
+		return err
+	}
+	fd, err := parentFD(ctx, root, name, false)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if err = writableParent(fd); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err = unix.Fstatat(fd, path.Base(name), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	return checkRemovable(fd, path.Base(name), &st)
+}
+
+func checkRemovable(fd int, name string, file *unix.Stat_t) error {
+	if err := removableAttributes(fd, name, unix.STATX_ATTR_APPEND|unix.STATX_ATTR_IMMUTABLE|unix.STATX_ATTR_MOUNT_ROOT); err != nil {
+		return err
+	}
+	return canRemove(fd, file)
+}
+
 func (a *action) absent(ctx context.Context, root *os.Root, name string) error {
 	fd, suffix, err := walkParent(ctx, root, name, false, true)
 	if err != nil {
@@ -485,10 +541,7 @@ func (a *action) prepare(ctx context.Context, root *os.Root, m Mutation, remaini
 		return 0, err
 	}
 	a.before = st
-	if err := removableAttributes(fd, path.Base(a.name), unix.STATX_ATTR_APPEND|unix.STATX_ATTR_IMMUTABLE|unix.STATX_ATTR_MOUNT_ROOT); err != nil {
-		return 0, err
-	}
-	if err := canRemove(fd, st); err != nil {
+	if err := checkRemovable(fd, path.Base(a.name), st); err != nil {
 		return 0, err
 	}
 	digest := Hash([]byte(v))

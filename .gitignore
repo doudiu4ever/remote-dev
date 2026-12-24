@@ -11,3 +11,5 @@
 authority.json
 device.json
 devices.json
+
+/node_modules/

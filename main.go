@@ -55,9 +55,13 @@ var usage = `remote-dev ` + version + `  Linux device manager and development MC
   remote-dev terminal read ID [--offset N] [--limit N]
   remote-dev terminal resize ID --rows N --cols N
   remote-dev terminal status|attach|close ID
-  remote-dev mcp     -dir ./keys/hub
+  remote-dev git status|scope|changes|list|create|delete|preview|restore --host NAME --root ALIAS [--workspace HANDLE] [--repo DIR] [--checkpoint ID] [--path FILE] [--cursor TOKEN] [--name LABEL] [--confirm --plan DIGEST]
+  remote-dev git review-mcp|export --host NAME --root ALIAS [--workspace HANDLE] [--repo DIR] [--state HASH] [--out NEW_FILE]
+  remote-dev mcp     -dir ./keys/hub [--check]
   remote-dev worker  (stdio, started via SSH)
 Default read-only. --exec grants full system account permissions. Repeat --root to authorize multiple directories.`
+
+var errHubCheck = errors.New("Hub compatibility check failed")
 
 func main() {
 	if socket := os.Getenv(askEnv); socket != "" {
@@ -82,9 +86,14 @@ func main() {
 		if ctx.Err() != nil {
 			if len(os.Args) > 1 {
 				switch os.Args[1] {
-				case "hub", "worker", "reverse", "serve", "mcp":
+				case "mcp":
+					if !errors.Is(err, errHubCheck) {
+						return
+					}
+					log.Print(err)
+				case "hub", "worker", "reverse", "serve":
 					return
-				case "write", "edit", "patch", "exec", "task", "terminal":
+				case "write", "edit", "patch", "exec", "task", "terminal", "git":
 					log.Print(err)
 				}
 			}
@@ -132,6 +141,9 @@ func run(ctx context.Context, args []string) error {
 	if op == "session" || op == "device" {
 		return adminCLI(ctx, op, args[1:])
 	}
+	if op == "git" {
+		return gitCLI(ctx, args[1:])
+	}
 	if op == "terminal" {
 		return terminalCLI(ctx, args[1:])
 	}
@@ -159,6 +171,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	var dir, host, listen, config, invite, binDir string
 	var life time.Duration
+	var checkHub bool
 	fs := flag.NewFlagSet(op, flag.ContinueOnError)
 	def := os.Getenv("REMOTE_DEV_DIR")
 	if op == "reverse" || op == "init" || op == "enroll" || op == "serve" {
@@ -180,7 +193,9 @@ func run(ctx context.Context, args []string) error {
 		fs.StringVar(&invite, "invite", "", "invitation file")
 	case "probe":
 		fs.StringVar(&host, "host", "", "online target")
-	case "reverse", "serve", "list", "mcp":
+	case "mcp":
+		fs.BoolVar(&checkHub, "check", false, "verify the Hub handshake and version, then exit")
+	case "reverse", "serve", "list":
 	default:
 		return errors.New(usage)
 	}
@@ -228,7 +243,13 @@ func run(ctx context.Context, args []string) error {
 	case "serve":
 		return serveReverse(ctx, dir)
 	case "mcp":
-		return stdio(ctx, dir)
+		if !checkHub {
+			return stdio(ctx, dir)
+		}
+		if err := checkCompatibility(ctx, dir); err != nil {
+			return fmt.Errorf("%w: %w", errHubCheck, err)
+		}
+		return nil
 	}
 	c, err := localConn(ctx, dir)
 	if err != nil {
@@ -257,4 +278,22 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	return enc.Encode(out)
+}
+
+func checkCompatibility(ctx context.Context, dir string) error {
+	conn, err := localConn(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	session, err := dialMCP(ctx, stream(conn))
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	info := session.InitializeResult().ServerInfo
+	if info == nil || info.Name != "remote-dev-gateway" || info.Version != version {
+		return errors.New("incompatible remote-dev Hub version")
+	}
+	return ctx.Err()
 }

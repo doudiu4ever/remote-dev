@@ -78,7 +78,7 @@ func openProjectFile(root *os.Root, name string, dir bool) (*os.File, error) {
 }
 
 type ReadInput struct {
-	WithHash bool `json:"with_hash,omitempty" jsonschema:"Include full file sha256 for versioned text edits (up to 16 MiB)"`
+	WithHash bool `json:"with_hash,omitempty" jsonschema:"Include full file sha256 and hard link count for versioned text edits (up to 16 MiB)"`
 	Location
 	StartLine int64  `json:"start_line,omitempty" jsonschema:"First line inclusive, starting at 1"`
 	EndLine   int64  `json:"end_line,omitempty" jsonschema:"Last line inclusive"`
@@ -88,6 +88,7 @@ type ReadInput struct {
 	Base64    bool   `json:"base64,omitempty" jsonschema:"Always return Base64, even for text"`
 }
 type FileChunk struct {
+	HardLinks  uint64 `json:"hard_links,omitempty"`
 	SHA256     string `json:"sha256,omitempty"`
 	Encoding   string `json:"encoding"`
 	Content    string `json:"content"`
@@ -255,6 +256,15 @@ func (r *Reader) ReadFile(ctx context.Context, root *os.Root, in ReadInput) (Fil
 		}
 		if len(data) > MaxEdit {
 			return out, ErrLargeEdit
+		}
+		info, err := f.Stat()
+		if err != nil {
+			return out, SafeError(err)
+		}
+		out.HardLinks = uint64(info.Sys().(*syscall.Stat_t).Nlink)
+		current, err := root.Stat(name)
+		if err != nil || out.HardLinks == 0 || !os.SameFile(info, current) {
+			return FileChunk{}, ErrConflict
 		}
 		out.SHA256 = Hash(data)
 		return r.chunk(ctx, root, bytes.NewReader(data), in, name, out)
