@@ -8,6 +8,7 @@ import (
 	"flag"
 	"os"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -26,6 +27,12 @@ type openRoot struct {
 	Host string `json:"host"`
 	Root string `json:"root" jsonschema:"Exact alias from list_roots"`
 }
+
+// A CLI command resolves an alias before it can validate the expected
+// workspace and submit the actual operation. Only that operation counts.
+type cliRoot openRoot
+
+const resolveOnly = "remote-dev/resolve-only"
 
 type handleInfo struct {
 	Access     string `json:"access"`
@@ -66,15 +73,20 @@ func (r *registry) resolve(in workspace.Location) (*link, handleInfo, error) {
 
 func (r *registry) workspaceTools(s *mcp.Server) {
 	mcp.AddTool(s, tool("list_roots", "List the authorized project aliases of one online host."),
-		func(_ context.Context, _ *mcp.CallToolRequest, in target) (*mcp.CallToolResult, rootList, error) {
+		func(ctx context.Context, _ *mcp.CallToolRequest, in target) (*mcp.CallToolResult, rootList, error) {
 			l := r.get(in.Host)
 			if l == nil {
 				return nil, rootList{}, errors.New("unknown or offline host")
 			}
+			release, err := r.admitLink(ctx, in.Host, l, confirmedRequest)
+			if err != nil {
+				return nil, rootList{}, err
+			}
+			defer release()
 			return nil, rootList{l.Host, l.Generation, workspace.SortedNames(l.workspaces)}, nil
 		})
 	mcp.AddTool(s, tool("open_workspace", "Open an authorized project; check access (read/write/exec). Reopen after disconnect or reconnect."),
-		func(_ context.Context, _ *mcp.CallToolRequest, in openRoot) (*mcp.CallToolResult, handleInfo, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, in openRoot) (*mcp.CallToolResult, handleInfo, error) {
 			l := r.get(in.Host)
 			if l == nil {
 				return nil, handleInfo{}, errors.New("unknown or offline host")
@@ -83,6 +95,15 @@ func (r *registry) workspaceTools(s *mcp.Server) {
 			if !ok {
 				return nil, handleInfo{}, errors.New("unauthorized project alias")
 			}
+			kind := confirmedRequest
+			if req.Params.Meta[resolveOnly] == true {
+				kind = pendingRequest
+			}
+			release, err := r.admitLink(ctx, in.Host, l, kind)
+			if err != nil {
+				return nil, handleInfo{}, err
+			}
+			defer release()
 			return nil, w, nil
 		})
 	forwardTool(s, r, workspace.ResultDecoder[workspace.DirInput, workspace.DirPage](), "list_dir", "List a directory including hidden entries. Repeat with next_cursor for more.")
@@ -136,16 +157,56 @@ func projectTool[I any](name, desc string) *mcp.Tool {
 // wait independently, and hold a slot until the write actually completes
 // or the existing heartbeat/session cleanup interrupts the transport.
 func (l *link) callWorkspace(ctx context.Context, name string, in any) (json.RawMessage, error) {
-	return l.callWithSlots(ctx, name, in, l.workspaceCalls)
+	return l.callWithSlots(ctx, name, in, l.workspaceCalls, admittedCall)
 }
 
-func (l *link) callWithSlots(ctx context.Context, name string, in any, slots chan struct{}) (json.RawMessage, error) {
+type callActivity uint8
+
+const (
+	admittedCall callActivity = iota // count an admitted RPC
+	lookupCall                       // count only an identifier confirmed by the Worker
+	mutationByID                     // protect a running mutation but still require a valid ID
+)
+
+// File tools reject admission via MCP. Git and development tools
+// report it in their structured result to preserve outcome semantics.
+func workerBusy(name string, raw json.RawMessage, err error) bool {
+	if err != nil {
+		var rejected *toolRejection
+		return errors.As(err, &rejected) && rejected.Error() == workspace.ErrBusy.Error()
+	}
+	if name != "project_git" && name != "develop" {
+		return false
+	}
+	var status struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(raw, &status) == nil && status.Error == workspace.ErrBusy.Error()
+}
+
+func (l *link) callWithSlots(ctx context.Context, name string, in any, slots chan struct{}, activity callActivity) (raw json.RawMessage, err error) {
 	ctx, cancel := context.WithTimeout(ctx, toolTimeout)
 	defer cancel()
+	// Only a cancellation after dispatch can leave the outcome uncertain.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case slots <- struct{}{}:
 	default:
 		return nil, workspace.ErrBusy
+	}
+	// The caller holds the session through response validation. Only
+	// admitted calls count as activity. Task lookups also need a valid ID.
+	var dispatched atomic.Bool
+	if l.activity != nil {
+		finish := l.activity.protectCall(activity)
+		defer func() {
+			if activity == admittedCall && dispatched.Load() && !workerBusy(name, raw, err) {
+				l.activity.touch()
+			}
+			finish()
+		}()
 	}
 	type response struct {
 		raw json.RawMessage
@@ -153,7 +214,21 @@ func (l *link) callWithSlots(ctx context.Context, name string, in any, slots cha
 	}
 	done := make(chan response, 1)
 	go func() {
-		raw, err := invoke[json.RawMessage](ctx, l.session, name, in)
+		var raw json.RawMessage
+		request, err := requestWithinFrame(name, in)
+		// Waiting for the registry and preparing the frame can outlast
+		// the request. Only a call handed to the SDK may have been sent.
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			dispatched.Store(true)
+			var result *mcp.CallToolResult
+			result, err = l.session.CallTool(ctx, request)
+			if err == nil {
+				raw, err = decodeToolResult[json.RawMessage](name, result)
+			}
+		}
 		<-slots
 		done <- response{raw, err}
 	}()
@@ -175,6 +250,11 @@ func forwardTool[I interface{ Where() workspace.Location }, O any](s *mcp.Server
 			if err != nil {
 				return nil, zero, err
 			}
+			release, err := r.admitLink(ctx, w.Host, l, pendingRequest)
+			if err != nil {
+				return nil, zero, err
+			}
+			defer release()
 			raw, err := l.callWorkspace(ctx, name, workerRequest[I]{l.grant, w.Root, in})
 			if r.get(w.Host) != l {
 				return nil, zero, errors.New("workspace disconnected; open it again")
@@ -245,10 +325,17 @@ func projectCall[I, O any](ctx context.Context, w *projects, slots chan struct{}
 }
 
 func workerTool[I any, O any](s *mcp.Server, w *projects, name string, fn func(context.Context, *os.Root, I) (O, error)) {
+	pageTool(s, w, name, func(_ *workspace.PageStore, ctx context.Context, root *os.Root, in I) (O, error) {
+		return fn(ctx, root, in)
+	})
+}
+
+func pageTool[I any, O any](s *mcp.Server, w *projects, name string, fn func(*workspace.PageStore, context.Context, *os.Root, I) (O, error)) {
 	mcp.AddTool(s, projectTool[workerRequest[I]](name, "Read an authorized project."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in workerRequest[I]) (*mcp.CallToolResult, O, error) {
 			var zero O
-			out, err := projectCall(ctx, w, w.slots.regular, in, fn)
+			w := w.forGrant(in.Grant)
+			out, err := projectCall(ctx, w, w.slots.regular, in, func(ctx context.Context, root *os.Root, arg I) (O, error) { return fn(w.pages, ctx, root, arg) })
 			if err != nil {
 				return nil, zero, workspace.SafeError(err)
 			}
@@ -340,7 +427,7 @@ func workspaceCLI(ctx context.Context, op string, args []string) error {
 	if op == "roots" {
 		return call("list_roots", target{*host})
 	}
-	w, err := invoke[handleInfo](ctx, s, "open_workspace", openRoot{*host, alias})
+	w, err := invoke[handleInfo](ctx, s, "open_workspace", cliRoot{*host, alias})
 	if err != nil {
 		return err
 	}

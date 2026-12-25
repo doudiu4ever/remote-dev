@@ -435,7 +435,7 @@ func TestReopenCannotSkipRevocation(t *testing.T) {
 	if closeErr != nil || err != nil {
 		t.Fatal(closeErr, err)
 	}
-	if err := h.r.setGrant(p, next, bad, openGrant); err != errRootRejected {
+	if err := h.r.setGrant(t.Context(), p, next, bad, openGrant); err != errRootRejected {
 		t.Fatal("missing root accepted", err)
 	}
 	// Check the Worker directly. The Hub already dropped the old route.

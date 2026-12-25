@@ -25,21 +25,29 @@ const adminIdle = 4 * time.Minute
 
 type adminRequest struct {
 	// Local callbacks on either side of the socket, never serialized.
-	saveInvite func(invitation) error
-	progress   func() error
-	Force      bool
-	Operation  string
-	ID         string
-	All        bool
-	Open       openOptions
-	SSH        *sshSettings
-	Approval   bool
-	TTL        time.Duration
-	Address    string
-	BinDir     string
+	saveInvite       func(invitation) error
+	progress         func() error
+	TerminalID       string
+	Fingerprint      string
+	Force            bool
+	Operation        string
+	ID               string
+	FromConversation string  `json:",omitempty"`
+	BindGeneration   *uint64 `json:",omitempty"` // zero until the first connection
+	All              bool
+	Open             openOptions
+	SSH              *sshSettings
+	Approval         bool
+	TTL              time.Duration
+	Address          string
+	BinDir           string
+	HubBuild         string
+	WorkerBuild      string
 }
 
 type adminResponse struct {
+	Running          []string      `json:"running,omitempty"`
+	Status           *hubStatus    `json:"status,omitempty"`
 	Progress         bool          `json:"progress,omitempty"`
 	Session          *sessionInfo  `json:"session,omitempty"`
 	Sessions         []sessionInfo `json:"sessions,omitempty"`
@@ -67,13 +75,30 @@ func (h *hub) manage(c net.Conn) error {
 	// Bound slow network operations independently. Always leave room for
 	// local lifecycle calls such as close, revoke and remove.
 	switch req.Operation {
-	case "add", "open", "update", "upgrade", "rotate", "roots", "invite":
+	case "review", "takeover":
+		// A valid stream may outlive any number of administrative
+		// requests, including the downgrade that ends this stream.
+		select {
+		case h.streams <- struct{}{}:
+			defer func() { <-h.streams }()
+		default:
+			return enc.Encode(adminResponse{Error: "too many review or takeover connections"})
+		}
+	case "inspect", "add", "open", "update", "upgrade", "rotate", "roots", "invite", "access":
 		select {
 		case h.operations <- struct{}{}:
 			defer func() { <-h.operations }()
 		default:
 			return enc.Encode(adminResponse{Error: "too many device operations in progress"})
 		}
+	}
+	if req.Operation == "review" || req.Operation == "takeover" {
+		idle.Stop()
+		c.SetDeadline(time.Time{})
+		if req.Operation == "takeover" {
+			return h.openTakeover(ctx, req, c)
+		}
+		return h.openReview(ctx, req, c)
 	}
 	// Keep reading after the last prompt so a disconnected operator cannot
 	// inadvertently leave an unfinished SSH setup running.
@@ -131,6 +156,9 @@ func (h *hub) manage(c net.Conn) error {
 		}
 	}
 	err = enc.Encode(out)
+	if req.Operation == "shutdown" && out.Error == "" {
+		h.stopOnce.Do(func() { close(h.stopRequested) })
+	}
 	if err != nil && out.Session != nil && (req.Operation == "add" || req.Operation == "open") {
 		r := h.r
 		r.closeSession(out.Session.ID)
@@ -138,11 +166,93 @@ func (h *hub) manage(c net.Conn) error {
 	return err
 }
 
+// A join and a permission change use the registry's per-session checks.
+// A new SSH connection and device-wide operations still need exclusivity.
+// Keep admission atomic with device revocation and session reservation.
+func (h *hub) admitAdmin(host, op string, cancel context.CancelFunc) (func(), bool) {
+	r := h.r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	shared := op == "roots" || op == "access" || op == "open" && (r.devices[host].Route == reverseRoute || r.byHost[host] != nil)
+	if _, busy := h.busy.Load(host); busy || !shared && h.scoped[host] > 0 {
+		return nil, false
+	}
+	if !shared {
+		h.busy.Store(host, cancel)
+		return func() { h.busy.Delete(host) }, false
+	}
+	if h.scoped == nil {
+		h.scoped = make(map[string]int)
+	}
+	h.scoped[host]++
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		h.scoped[host]--
+		if h.scoped[host] == 0 {
+			delete(h.scoped, host)
+		}
+	}, true
+}
+
 func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adminResponse, error) {
 	var out adminResponse
 	host := req.Open.Host
 	r := h.r
+	if req.Fingerprint != "" {
+		ctx = context.WithValue(ctx, sshPinKey{}, req.Fingerprint)
+	}
 	switch req.Operation {
+	case "inspect":
+		r.mu.RLock()
+		_, s, e := r.lookupLocked(req.ID)
+		if e != nil || s == nil || s.live == nil || !r.onlineLocked(s.info.Host) {
+			r.mu.RUnlock()
+			return out, errors.New("session unavailable")
+		}
+		l, roots := s.live, s.roots
+		r.mu.RUnlock()
+		if e = l.probe(ctx); e != nil {
+			return out, errors.New("worker probe failed")
+		}
+		if roots == nil {
+			roots = workspace.Specs{}
+		}
+		checked, e := invoke[ack](ctx, l.session, "check_projects", projectCheck{l.grant, roots})
+		if e != nil || !checked.OK {
+			return out, errors.New("cannot verify project directories; check names, permissions and directory identities")
+		}
+		if l.access == accessExec {
+			ids, e := invoke[retainedIDs](ctx, l.session, "retained_jobs", retainedCheck{Grant: l.grant, Snapshot: true})
+			if e != nil || ids.IDs == nil {
+				return out, errors.New("cannot inspect running tasks")
+			}
+			out.Running = ids.IDs
+		}
+		if !r.liveLink(l.Host, l) {
+			return out, errors.New("session changed during inspection")
+		}
+		return out, nil
+	case "health":
+		out.Status = h.health()
+		return out, nil
+	case "shutdown":
+		// A service ID is reused by automatic restarts. A shutdown
+		// belongs only to the instance seen in the preceding health call.
+		if req.ID == "" || req.ID != h.instance {
+			return out, errors.New("Hub instance changed; review status and sessions before stopping")
+		}
+		r.mu.Lock()
+		if len(r.byHost) > 0 && !req.Force {
+			r.mu.Unlock()
+			return out, errors.New("active sessions; review session list and close them before stopping, or authorize --force")
+		}
+		r.stopping = true
+		r.mu.Unlock()
+		// Drain remote scopes under the management request's budget.
+		// The CLI's short process-exit deadline starts after this reply.
+		r.shutdown()
+		return out, nil
 	case "list":
 		out.Sessions = r.sessions(req.All)
 		return out, nil
@@ -159,6 +269,22 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 			return out, errors.New("unknown device")
 		}
 		return out, nil
+	case "bind":
+		if !req.Force || req.FromConversation == "" || req.BindGeneration == nil {
+			return out, errors.New("review session show and pass --from-conversation, --generation and --confirm")
+		}
+		session, e := r.show(req.ID)
+		if e != nil {
+			return out, e
+		}
+		finish, _ := h.admitAdmin(session.Host, req.Operation, func() {})
+		if finish == nil {
+			return out, errors.New("another operation in progress on this device")
+		}
+		defer finish()
+		info, e := r.rebind(ctx, req.ID, req.FromConversation, *req.BindGeneration, req.Open.Conversation)
+		out.Session = &info
+		return out, e
 	case "close":
 		s, err := r.closeSession(req.ID)
 		out.Session = &s
@@ -172,11 +298,24 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if _, loaded := h.busy.LoadOrStore(host, cancel); loaded {
+	finish, shared := h.admitAdmin(host, req.Operation, cancel)
+	if finish == nil {
 		return out, errors.New("another operation in progress on this device")
 	}
-	defer h.busy.Delete(host)
+	defer finish()
 	d := r.snapshot(host)
+	if req.Fingerprint != "" && req.Operation != "add" {
+		if d.Route != directRoute || (req.Operation == "update" && req.SSH == nil) {
+			return out, errors.New("--fingerprint requires an SSH connection")
+		}
+		if r.hasSession(host) {
+			data, e := os.ReadFile(h.hostKeys(d))
+			fp, check := fingerprint(data)
+			if e != nil || check != nil || fp != req.Fingerprint {
+				return out, errors.New("SSH fingerprint mismatch for existing connection")
+			}
+		}
+	}
 	roots := req.Open.Roots
 	if err := roots.Validate(); err != nil {
 		return out, err
@@ -193,7 +332,7 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 		}
 		d, err = newSSH(host, *req.SSH, roots)
 		if err == nil {
-			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, req.Open.Offline, true, ask, req.progress)
+			s, err = h.connectSSH(ctx, d, req.Open, true, ask, req.progress)
 			if err != nil && r.snapshot(host).ID != d.ID {
 				os.Remove(h.hostKeys(d))
 			}
@@ -203,22 +342,37 @@ func (h *hub) handle(ctx context.Context, req adminRequest, ask promptFunc) (adm
 			return out, errors.New("device not registered")
 		}
 		if d.Route == directRoute {
-			if r.hasSession(host) {
-				return out, errors.New("SSH session already open")
+			if shared {
+				// Never promote a join to a new SSH connection if the
+				// original session closed after admission.
+				s, err = h.join(ctx, d, req.Open)
+			} else {
+				s, err = h.connectSSH(ctx, d, req.Open, false, ask, nil)
 			}
-			s, err = h.connectSSH(ctx, d, roots, req.Open.Access, req.Open.Offline, false, ask, nil)
 		} else {
-			s, err = h.open(req.Open)
+			s, err = h.openReverse(ctx, req.Open)
 		}
-	case "roots":
-		s, err = r.changeRoots(host, roots, req.Force)
+	case "roots", "access":
+		// Only the original, unbound roots command predates scoped approval.
+		if (req.Operation == "access" || req.Open.Conversation != "") && (req.Open.SessionID == "" || req.Open.Generation == 0) {
+			return out, errors.New("check session show and supply --session and --generation for the reviewed scope")
+		}
+		s, err = r.changeSession(ctx, req.Open, req.Force, req.Operation == "access")
 	case "invite":
 		_, err := h.issueInvite(host, req.Address, req.Approval, req.TTL, roots, req.saveInvite)
 		return out, err
 	case "rotate":
 		return out, h.rotate(r.peer(host))
 	case "upgrade":
-		return out, h.upgrade(ctx, d, req.BinDir, ask, req.progress)
+		if req.HubBuild != "" && req.HubBuild != runningDigest() {
+			return out, errors.New("Hub build changed; review before upgrading")
+		}
+		if req.ID != "" {
+			if !d.active() || d.ID != req.ID {
+				return out, errors.New("registered device changed; inspect before upgrading")
+			}
+		}
+		return out, h.upgrade(ctx, d, req, ask)
 	case "update":
 		if req.SSH != nil {
 			if !d.active() || d.Route != directRoute || r.hasSession(host) {
@@ -312,7 +466,7 @@ func admin(ctx context.Context, dir string, req adminRequest) (adminResponse, er
 	if workspace.EncodedSize(req) > 24<<10 {
 		return out, errors.New("admin request too large")
 	}
-	c, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", filepath.Join(dir, adminName))
+	c, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", filepath.Join(hubSocketDir(dir), adminName))
 	if err != nil {
 		return out, fmt.Errorf("connect to Hub admin socket: %w", err)
 	}
@@ -428,6 +582,7 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 	var write, execute bool
 	var ssh sshSettings
 	var timeout time.Duration
+	var bindGeneration uint64
 	var outFile string
 	positional := func(v *string) {
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -436,6 +591,34 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 		}
 	}
 	switch op {
+	case "session open", "session roots", "session access", "session bind", "device add":
+		if sub == "access" || sub == "roots" {
+			fs.StringVar(&req.Open.SessionID, "session", "", "reviewed session ID")
+			fs.Uint64Var(&req.Open.Generation, "generation", 0, "reviewed session generation")
+		}
+		fs.StringVar(&req.Open.Conversation, "conversation", "", "approved binding from remote_dev_setup")
+		if sub != "bind" {
+			fs.BoolVar(&req.Open.Shared, "allow-shared", false, "confirm overlap with writable sessions")
+		}
+		if sub == "open" || sub == "add" {
+			fs.DurationVar(&req.Open.Idle, "idle", 0, "close after inactivity (0 keeps session)")
+		}
+	}
+	switch op {
+	case "device add", "device update", "device upgrade", "session open":
+		fs.StringVar(&req.Fingerprint, "fingerprint", "", "independently verified SHA256 SSH host fingerprint")
+	}
+	switch op {
+	case "session bind":
+		positional(&req.ID)
+		fs.StringVar(&req.FromConversation, "from-conversation", "", "reviewed original conversation binding")
+		fs.Uint64Var(&bindGeneration, "generation", 0, "reviewed generation (0 before first connection)")
+		fs.BoolVar(&req.Force, "confirm", false, "authorize recovery in a newly verified client")
+	case "session access":
+		positional(&req.Open.Host)
+		fs.StringVar(&req.Open.Host, "host", req.Open.Host, "host")
+		fs.StringVar(&req.Open.Access, "access", "", "read, write or exec")
+		fs.BoolVar(&req.Force, "force", false, "stop blocking tasks")
 	case "session list":
 		fs.BoolVar(&req.All, "all", false, "include ended sessions")
 	case "session wait", "session close", "session show":
@@ -486,6 +669,9 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 			fs.StringVar(&outFile, "out", "", "invitation file")
 			fs.BoolVar(&req.Approval, "require-approval", false, "require operator approval")
 		case "upgrade":
+			fs.StringVar(&req.WorkerBuild, "worker-sha256", "", "require this Worker digest and the Hub release version")
+			fs.StringVar(&req.HubBuild, "hub-sha256", "", "require this running Hub build")
+			fs.StringVar(&req.ID, "online-id", "", "require this registered device and an existing connection")
 			fs.StringVar(&req.BinDir, "bin-dir", "", "release directory")
 		}
 	default:
@@ -509,6 +695,12 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 	var retentionSpecified bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "generation":
+			if sub == "bind" {
+				req.BindGeneration = &bindGeneration
+			} else if req.Open.Generation == 0 {
+				empty = f.Name
+			}
 		case "offline":
 			retentionSpecified = true
 		case "port", "password":
@@ -516,7 +708,7 @@ func adminCLI(ctx context.Context, group string, args []string) error {
 		case "ssh", "ip", "user", "identity":
 			req.SSH = &ssh
 			fallthrough
-		case "bin-dir":
+		case "session", "bin-dir", "conversation", "from-conversation", "fingerprint", "online-id", "hub-sha256", "worker-sha256":
 			if f.Value.String() == "" {
 				empty = f.Name
 			}

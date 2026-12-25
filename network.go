@@ -2,15 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -20,21 +23,27 @@ import (
 const socketName = "agent.sock"
 
 type hub struct {
-	ctx                   context.Context
-	sshConfig, binDir     string
-	admin, local, ingress net.Listener
-	r                     *registry
-	lock                  *os.File
-	ca                    authority
-	cancel                context.CancelFunc
-	wg                    sync.WaitGroup
-	busy                  sync.Map
-	operations            chan struct{}
+	stopRequested                          chan struct{}
+	stopOnce                               sync.Once
+	ctx                                    context.Context
+	sshConfig, binDir, serviceID, instance string
+	admin, local, ingress, dialogs         net.Listener
+	r                                      *registry
+	lock, installation, releaseLock        *os.File
+	ca                                     authority
+	cancel                                 context.CancelFunc
+	wg                                     sync.WaitGroup
+	busy                                   sync.Map       // exclusive operations, cancellable by device revocation
+	scoped                                 map[string]int // concurrent session requests under registry.mu
+	operations, streams                    chan struct{}
 }
 
 func (h *hub) close() {
 	h.r.shutdown()
 	h.cancel()
+	if h.dialogs != nil {
+		h.dialogs.Close()
+	}
 	if h.admin != nil {
 		h.admin.Close()
 	}
@@ -45,6 +54,12 @@ func (h *hub) close() {
 		h.ingress.Close()
 	}
 	h.wg.Wait()
+	if h.installation != nil {
+		h.installation.Close()
+	}
+	if h.releaseLock != nil {
+		h.releaseLock.Close()
+	}
 	h.lock.Close()
 }
 
@@ -79,10 +94,62 @@ func (h *hub) serve(ctx context.Context, l net.Listener, limit int, fn func(net.
 	})
 }
 
-func startHub(parent context.Context, dir, listen, config, binDir string) (*hub, error) {
-	if err := checkDir(dir); err != nil {
+func (r *registry) loadDevices() error {
+	dir := r.dir
+	if err := loadJSON(filepath.Join(dir, "devices.json"), &r.devices); err != nil {
+		return err
+	}
+	if r.devices == nil {
+		return errors.New("missing device database")
+	}
+	for name, d := range r.devices {
+		if !validHost(name) || d.Host != name || d.HostKeyFile != "" && !tokenPattern.MatchString(d.HostKeyFile) || !tokenPattern.MatchString(d.ID) || d.Roots.Validate() != nil ||
+			(d.Route != reverseRoute && d.Route != directRoute) || d.Route == directRoute && (d.SSH == nil || d.SSH.validate() != nil || !buildPattern.MatchString(d.Build)) {
+			return errors.New("invalid persisted device")
+		}
+	}
+	return nil
+}
+
+// The plugin places a lock file next to each managed executable. All
+// Hubs using this installation must stop before the shared selection moves.
+func holdInstallation() (*os.File, error) {
+	exe, err := os.Executable()
+	if err != nil {
 		return nil, err
 	}
+	return holdSelection(filepath.Dir(exe))
+}
+
+// A standalone executable can also deploy Workers from a managed release.
+// Preserve symlink/.. semantics just like artifact does.
+func holdRelease(dir string) (*os.File, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	return holdSelection(dir + "/" + runtime.GOARCH)
+}
+
+func holdSelection(dir string) (*os.File, error) {
+	f, err := os.OpenFile(dir+"/.remote-dev-use", os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("managed CLI selection is changing: %w", err)
+	}
+	return f, nil
+}
+
+func startHub(parent context.Context, dir, listen, config, binDir string) (*hub, error) {
+	return startInstance(parent, dir, listen, config, binDir, "")
+}
+
+func lockHubDir(dir string) (*os.File, error) {
 	// Listener lifetimes are shorter than the registry lifetime: a previous
 	// Hub can still be finishing a write after closing its sockets.
 	lock, err := os.Open(dir)
@@ -96,36 +163,48 @@ func startHub(parent context.Context, dir, listen, config, binDir string) (*hub,
 		}
 		return nil, err
 	}
+	return lock, nil
+}
+
+func startInstance(parent context.Context, dir, listen, config, binDir, serviceID string) (*hub, error) {
+	if err := checkDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := lockHubDir(dir)
+	if err != nil {
+		return nil, err
+	}
 	r := newRegistry(dir)
 	ctx, cancel := context.WithCancel(parent)
-	h := &hub{operations: make(chan struct{}, 16), ctx: ctx, sshConfig: config, binDir: binDir, r: r, lock: lock, cancel: cancel}
+	h := &hub{serviceID: serviceID, instance: rand.Text(), stopRequested: make(chan struct{}), operations: make(chan struct{}, 16), streams: make(chan struct{}, 16), ctx: ctx, sshConfig: config, binDir: binDir, r: r, lock: lock, cancel: cancel}
 	ok := false
 	defer func() {
 		if !ok {
 			h.close()
 		}
 	}()
-	if err := loadJSON(filepath.Join(dir, "devices.json"), &r.devices); err != nil {
+	if h.installation, err = holdInstallation(); err != nil {
 		return nil, err
 	}
-	if r.devices == nil {
-		return nil, errors.New("missing device database")
+	if h.releaseLock, err = holdRelease(binDir); err != nil {
+		return nil, err
 	}
-	for name, d := range r.devices {
-		if !validHost(name) || d.Host != name || d.HostKeyFile != "" && !tokenPattern.MatchString(d.HostKeyFile) || !tokenPattern.MatchString(d.ID) || d.Roots.Validate() != nil ||
-			(d.Route != reverseRoute && d.Route != directRoute) || d.Route == directRoute && (d.SSH == nil || d.SSH.validate() != nil || !buildPattern.MatchString(d.Build)) {
-			return nil, errors.New("invalid persisted device")
-		}
+	if err = r.loadDevices(); err != nil {
+		return nil, err
 	}
-	h.local, err = net.Listen("unix", filepath.Join(dir, socketName))
+	h.local, err = listenLocal(dir, socketName)
 	if err != nil {
 		return nil, err
 	}
-	h.admin, err = net.Listen("unix", filepath.Join(dir, adminName))
+	h.admin, err = listenLocal(dir, adminName)
 	if err != nil {
 		return nil, err
 	}
-	for _, n := range []string{socketName, adminName} {
+	h.dialogs, err = listenLocal(dir, dialogSocket)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range []string{socketName, adminName, dialogSocket} {
 		if err = os.Chmod(filepath.Join(dir, n), 0600); err != nil {
 			return nil, err
 		}
@@ -144,8 +223,9 @@ func startHub(parent context.Context, dir, listen, config, binDir string) (*hub,
 		}
 		h.serve(ctx, h.ingress, 64, func(raw net.Conn, release func()) error { return h.acceptReverse(tls.Server(raw, cfg), release) })
 	}
+	h.serveDialogs(ctx)
 	h.serve(ctx, h.local, 16, func(c net.Conn, _ func()) error { return r.gateway().Run(ctx, stream(c)) })
-	h.serve(ctx, h.admin, cap(h.operations)+8, func(c net.Conn, _ func()) error { return h.manage(c) })
+	h.serve(ctx, h.admin, cap(h.operations)+cap(h.streams)+8, func(c net.Conn, _ func()) error { return h.manage(c) })
 	ok = true
 	return h, nil
 }
@@ -260,8 +340,10 @@ func (r *registry) withdrawRenewalLocked(d device) error {
 		// Keep the live registry correct even if the rollback write failed.
 		// The next successful database write includes this correction.
 		r.devices[d.Host] = d
-		if s := r.byHost[d.Host]; s != nil && r.peers[d.Host] == nil {
-			r.expireWaitingLocked(s)
+		if r.peers[d.Host] == nil {
+			for _, s := range r.membersLocked(d.Host) {
+				r.expireWaitingLocked(s)
+			}
 		}
 	}
 	return err
@@ -271,12 +353,12 @@ func (h *hub) rotate(p *peer) error {
 	if p == nil {
 		return errors.New("device offline")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.renewal.Lock()
+	defer p.renewal.Unlock()
 	r := h.r
 	r.mu.Lock()
 	d := r.devices[p.base.Host]
-	if r.peers[d.Host] != p || !r.onlineLocked(d.Host) || !d.active() || d.Route != reverseRoute {
+	if r.peers[d.Host] != p || (!p.ready && !p.confirmed) || p.ctx.Err() != nil || d.expired() || !d.active() || d.Route != reverseRoute {
 		r.mu.Unlock()
 		return errors.New("need an online, unexpired reverse device")
 	}
@@ -326,6 +408,9 @@ func (h *hub) rotate(p *peer) error {
 }
 
 func localConn(ctx context.Context, dir string) (net.Conn, error) {
+	return dialLocalSocket(ctx, dir, socketName)
+}
+func dialLocalSocket(ctx context.Context, dir, name string) (net.Conn, error) {
 	dir, err := privateDirPath(dir, false)
 	if err != nil {
 		return nil, err
@@ -333,15 +418,26 @@ func localConn(ctx context.Context, dir string) (net.Conn, error) {
 	if err := checkDir(dir); err != nil {
 		return nil, err
 	}
-	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", filepath.Join(dir, socketName))
+	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", filepath.Join(hubSocketDir(dir), name))
 }
 
 // The short-lived stdio adapter owns no network or routing state.
 func stdio(ctx context.Context, dir string) error {
-	c, err := localConn(ctx, dir)
+	c, err := dialLocalSocket(ctx, dir, dialogSocket)
 	if err != nil {
 		return err
 	}
+	var proof [32]byte
+	rand.Read(proof[:])
+	if _, e := c.Write(proof[:]); e != nil {
+		c.Close()
+		return e
+	}
+	fmt.Fprintln(os.Stderr, "Authorize this dedicated MCP process with --conversation", digest(proof[:]))
+	clear(proof[:])
+	return pipeStdio(ctx, c)
+}
+func pipeStdio(ctx context.Context, c net.Conn) error {
 	defer c.Close()
 	done := make(chan error, 2)
 	go func() {

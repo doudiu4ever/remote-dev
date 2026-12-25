@@ -103,6 +103,8 @@ func fingerprint(data []byte) (string, error) {
 	return ssh.FingerprintSHA256(key), nil
 }
 
+type sshPinKey struct{}
+
 type promptFunc func(context.Context, string, bool) ([]byte, error)
 
 func (h *hub) trustSSH(ctx context.Context, d device, ask promptFunc) error {
@@ -139,6 +141,10 @@ func (h *hub) trustSSH(ctx context.Context, d device, ask promptFunc) error {
 	if err != nil {
 		return errors.New("cannot obtain SSH host key; verify address, port and SSH configuration")
 	}
+	pin, _ := ctx.Value(sshPinKey{}).(string)
+	if pin != "" && pin != fp {
+		return errors.New("SSH fingerprint mismatch; verify again")
+	}
 	old, err := os.ReadFile(path)
 	label := "First connection"
 	if err == nil {
@@ -152,6 +158,9 @@ func (h *hub) trustSSH(ctx context.Context, d device, ask promptFunc) error {
 		label = "WARNING: SSH host key changed! Previous " + prev
 	} else if !os.IsNotExist(err) {
 		return err
+	}
+	if pin != "" {
+		return writeAtomic(path, data, 0600)
 	}
 	target := d.SSH.Alias
 	if target == "" {
@@ -415,11 +424,22 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 	var zero sessionInfo
 	r := h.r
 	parent := ctx
-	var roots workspace.Specs
+	var group []*hubSession
+	roots := make(map[*hubSession]workspace.Specs)
+	access := make(map[*hubSession]string)
 	if s != nil {
 		parent = s.ctx
 		r.mu.RLock()
-		roots = s.roots
+		for _, m := range r.membersLocked(d.Host) {
+			// A join that raced a disconnect is still the caller's
+			// responsibility. Its failure cannot reject the existing group.
+			if m.joiningSSH {
+				continue
+			}
+			group = append(group, m)
+			roots[m] = m.roots
+			access[m] = m.info.Access
+		}
 		r.mu.RUnlock()
 	}
 	cmd := h.sshCmd(parent, d, h.hostKeys(d), "yes", "exec "+remoteDir(d)+"/"+executable(d)+" worker")
@@ -449,35 +469,106 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 	if v.Version != d.Version || v.Arch != d.Arch || v.Hash != d.Build {
 		return zero, errors.New("running SSH worker does not match the registered build")
 	}
-	if err = r.deliverClosed(p, d.ID); err != nil {
+	// A group can take longer to restore than the SSH idle deadline.
+	// Monitor this candidate through restoration and normal operation.
+	disconnected := make(chan struct{})
+	go func() {
+		_ = p.base.wait(p.ctx, 15*time.Second)
+		p.cancel()
+		close(disconnected)
+	}()
+	// Reconnects can reattach live keepers before the last project is
+	// checked. Register for revocation now, but admit no traffic until
+	// the group has settled. An upgrade keeps its old peer until commit.
+	expected := old
+	if old == nil && s != nil {
+		r.mu.Lock()
+		cur, leader := r.devices[d.Host], r.byHost[d.Host]
+		if r.stopping || leader == nil || leader.ctx != s.ctx || r.peers[d.Host] != nil ||
+			(add && cur.ID != "") || (!add && (cur.ID != d.ID || !cur.active())) {
+			r.mu.Unlock()
+			return zero, errors.New("SSH connection or registration changed")
+		}
+		p.initialCleanup = make(chan struct{})
+		expected, r.peers[d.Host] = p, p
+		r.mu.Unlock()
+		defer func() {
+			if !keep {
+				p.waitInitialCleanup()
+				r.detach(p)
+			}
+		}()
+		h.wg.Go(func() {
+			defer close(p.initialCleanup)
+			_ = r.deliverClosed(p, d.ID)
+		})
+	} else if err = r.deliverClosed(p, d.ID); err != nil {
 		return zero, err
 	}
-	var live *link
-	if s != nil {
-		live, err = prepareGrant(p, configuration{Recovery: s.nextRecovery(old != nil, p.hash), Roots: roots, Access: s.info.Access, Force: true})
-		if err != nil {
-			if old == nil && errors.Is(err, errRootRejected) {
-				// Keep the authenticated retry transport alive to revoke the
-				// old scope. A failed upgrade must preserve its current grant.
-				r.mu.Lock()
-				rejected := r.byHost[d.Host] == s && r.peers[d.Host] == nil && s.info.Generation != 0
-				if rejected {
-					defer s.stop()
-					s.stop = func() {}
-					r.finishLocked(s, "roots_rejected")
-				}
-				r.mu.Unlock()
-				if rejected {
-					r.deliverClosed(p, d.ID)
-				}
+	candidates := make(map[*hubSession]*link)
+	prepare := func(m *hubSession) (*link, error) {
+		m.grantMu.Lock()
+		defer m.grantMu.Unlock()
+		for waited := false; ; waited = true {
+			r.mu.RLock()
+			active := r.activeLocked(m) && m.ctx.Err() == nil && r.peers[d.Host] == expected
+			blocked := m.info.Generation == 0 && r.pendingOverlapLocked(d.ID, roots[m])
+			r.mu.RUnlock()
+			if !active {
+				return nil, nil
 			}
+			if !blocked {
+				break
+			}
+			if waited {
+				return nil, errRootBusy
+			}
+			// Admission only depends on the matching leases. Teardown
+			// still waits for the complete initial cleanup batch.
+			if err := r.deliverClosedFor(p.ctx, p, d.ID, roots[m]); err != nil {
+				return nil, err
+			}
+		}
+		// The candidate outlives the handshake. An upgrade still belongs
+		// to its administrator until the whole group commits.
+		if old != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return prepareGrant(p, configuration{Scope: m.info.ID, Recovery: m.nextRecovery(old != nil, p.hash), Roots: roots[m], Access: access[m], Force: true})
+	}
+	if old == nil {
+		restored := h.restoreGrants(p, group, roots, prepare)
+		err = r.settleRestoration(p, d.ID, group, restored)
+		if err != nil {
 			return zero, err
+		}
+		for i, m := range group {
+			if restored[i].live != nil {
+				candidates[m] = restored[i].live
+			}
+		}
+	} else {
+		// An upgrade still requires every scope on the candidate.
+		for _, m := range group {
+			if err := ctx.Err(); err != nil {
+				return zero, err
+			}
+			live, e := prepare(m)
+			if e != nil {
+				return zero, e
+			}
+			if live != nil {
+				candidates[m] = live
+			}
 		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur := r.devices[d.Host]
-	if ctx.Err() != nil || p.ctx.Err() != nil || r.byHost[d.Host] != s || r.peers[d.Host] != old ||
+	if leader := r.byHost[d.Host]; leader != nil && s != nil && leader.ctx == s.ctx {
+		s = leader
+	}
+	if ctx.Err() != nil || p.ctx.Err() != nil || r.byHost[d.Host] != s || r.peers[d.Host] != expected ||
 		(add && cur.ID != "") || (!add && (cur.ID != d.ID || !cur.active())) {
 		return zero, errors.New("SSH connection or registration changed")
 	}
@@ -497,17 +588,35 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 	}
 	r.peers[d.Host] = p
 	p.ready = true
-	r.publishLocked(s, roots, live)
+	// A busy scope may already have recovered while a sibling was slow.
+	for _, m := range r.membersLocked(d.Host) {
+		if m.live != nil {
+			m.info.State = "online"
+		}
+	}
+	for m, live := range candidates {
+		if r.activeLocked(m) {
+			r.publishLocked(m, roots[m], live)
+		} else {
+			p.enqueueRevokeLocked(m)
+		}
+	}
+	if len(p.pending) > 0 {
+		go r.resetPeer(p)
+	}
 	keep = true
 	if old != nil {
 		old.cancel()
 	}
-	h.wg.Go(func() { h.followSSH(d.Host, s, p) })
-	return s.info, err
+	h.wg.Go(func() { <-disconnected; h.followSSH(d.Host, s, p) })
+	return r.sessionViewLocked(s), err
 }
 
-func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, access string, offline time.Duration, add bool, ask promptFunc, progress func() error) (sessionInfo, error) {
+func (h *hub) connectSSH(ctx context.Context, d device, o openOptions, add bool, ask promptFunc, progress func() error) (sessionInfo, error) {
 	var zero sessionInfo
+	if err := o.validateBinding(); err != nil {
+		return zero, err
+	}
 	pw, err := h.credentials(ctx, d, ask)
 	if err != nil {
 		return zero, err
@@ -529,10 +638,15 @@ func (h *hub) connectSSH(ctx context.Context, d device, roots workspace.Specs, a
 	if ctx.Err() != nil {
 		return zero, ctx.Err()
 	}
-	s, err := h.reserveAccess(d, roots, access, offline)
+	s, err := h.reserveFor(d, o)
 	if err != nil {
 		return zero, err
 	}
+	release := s.inUse()
+	if release == nil {
+		return sessionInfo{}, errSessionExpired
+	}
+	defer release()
 	info, err := h.startSSH(ctx, d, pw, s, nil, add)
 	if err != nil {
 		h.r.closeSession(s.info.ID)
@@ -546,7 +660,6 @@ const sshCleanupNotice = "SSH command termination unconfirmed. If commands were 
 // peer exits without reconnecting or invalidating the new authorization.
 func (h *hub) followSSH(host string, s *hubSession, p *peer) {
 	r := h.r
-	_ = p.base.wait(p.ctx, 15*time.Second)
 	owner := r.detach(p)
 	p.close()
 	if !owner {
@@ -554,7 +667,11 @@ func (h *hub) followSSH(host string, s *hubSession, p *peer) {
 	}
 	for delay := time.Second; s.ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
 		r.mu.RLock()
-		retry := r.byHost[host] == s && r.peers[host] == nil
+		leader := r.byHost[host]
+		retry := leader != nil && leader.ctx == s.ctx && r.peers[host] == nil
+		if retry {
+			s = leader
+		}
 		d := r.devices[host]
 		r.mu.RUnlock()
 		if !retry {
@@ -572,8 +689,8 @@ func (h *hub) followSSH(host string, s *hubSession, p *peer) {
 		})
 		if changed {
 			r.mu.Lock()
-			if r.byHost[host] == s && r.peers[host] == nil {
-				r.finishLocked(s, "host_key_changed")
+			if cur := r.byHost[host]; cur != nil && cur.ctx == s.ctx && r.peers[host] == nil {
+				r.finishAllLocked(host, "host_key_changed")
 			}
 			r.mu.Unlock()
 			return
@@ -582,18 +699,24 @@ func (h *hub) followSSH(host string, s *hubSession, p *peer) {
 			continue
 		}
 		r.mu.RLock()
+		previous := s
+		s = r.byHost[host]
+		if s == nil || s.ctx != previous.ctx || r.peers[host] != nil {
+			r.mu.RUnlock()
+			return
+		}
 		pw := bytes.Clone(s.password)
 		r.mu.RUnlock()
 		_, err = h.startSSH(s.ctx, d, pw, s, nil, false)
 		clear(pw)
-		if errors.Is(err, errSSHAuth) || errors.Is(err, errRootRejected) {
+		if errors.Is(err, errSSHAuth) || errors.Is(err, errRootRejected) || errors.Is(err, errOldWorker) {
 			state := "authentication_rejected"
 			if errors.Is(err, errRootRejected) {
 				state = "roots_rejected"
 			}
 			r.mu.Lock()
-			if r.byHost[host] == s && r.peers[host] == nil {
-				r.finishLocked(s, state)
+			if cur := r.byHost[host]; cur != nil && cur.ctx == s.ctx && r.peers[host] == nil {
+				r.finishAllLocked(host, state)
 			}
 			r.mu.Unlock()
 			return

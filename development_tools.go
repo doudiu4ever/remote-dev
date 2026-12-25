@@ -18,6 +18,8 @@ func (r *registry) awaitTask(ctx context.Context, out devReply, ms int) (devRepl
 	if ms <= 0 || out.Data.Task.State != "running" {
 		return out, nil
 	}
+	// A successful first reply has established that this is a live task.
+	defer r.usingProject(ctx, projectRef{Workspace: out.Workspace, Host: out.Host})()
 	window := time.Duration(ms) * time.Millisecond
 	deadline := time.Now().Add(window)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
@@ -125,6 +127,20 @@ func expose[I any](s *mcp.Server, name, desc string, read bool, fn func(context.
 	})
 }
 
+// Keep an authorization active across a multi-RPC request including
+// time spent waiting between polls. No route or RPC slot is held here.
+func (r *registry) usingProject(ctx context.Context, ref projectRef) func() {
+	l, w, err := r.resolve(workspace.Location{Host: ref.Host, Workspace: ref.Workspace})
+	if err != nil {
+		return func() {}
+	}
+	if release, err := r.admitLink(ctx, w.Host, l, confirmedRequest); err == nil {
+		return release
+	}
+	// Subsequent polls will reject the expired handle.
+	return func() {}
+}
+
 func (r *registry) developmentTools(s *mcp.Server) {
 	r.terminalTool(s)
 	for name, desc := range map[string]string{
@@ -136,7 +152,7 @@ func (r *registry) developmentTools(s *mcp.Server) {
 			return r.callDev(ctx, in.projectRef, devCall{Tool: name, ID: in.ID, Mutation: &in.Mutation})
 		})
 	}
-	expose(s, "upload_edit", "Send a base64 chunk (up to 24576 raw bytes) of UTF-8 JSON mutation arguments excluding workspace, host and op_id. Repeat tool name, op_id, full size and SHA-256. Last chunk applies.", false,
+	expose(s, "upload_edit", "Send a base64 chunk (up to 24576 raw bytes) of UTF-8 JSON mutation arguments excluding workspace, host, op_id and any bridge conversation field. Keep those fields on the outer call. Repeat tool name, op_id, full size and SHA-256. Last chunk applies.", false,
 		func(ctx context.Context, in uploadRequest) (devReply, error) {
 			return r.callDev(ctx, in.projectRef, devCall{Tool: "upload_edit", ID: in.ID, Part: &in.editPart})
 		})

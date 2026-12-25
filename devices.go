@@ -180,8 +180,10 @@ func (r *registry) saveLocked(d device) error {
 		// A reconnect can resolve a pending renewal but fail before attach.
 		// No peer would then detach to reschedule the waiting session.
 		if d.active() && (d.Expires != previous.Expires || d.NextExpires != previous.NextExpires) {
-			if s := r.byHost[d.Host]; s != nil && r.peers[d.Host] == nil {
-				r.expireWaitingLocked(s)
+			if r.peers[d.Host] == nil {
+				for _, s := range r.membersLocked(d.Host) {
+					r.expireWaitingLocked(s)
+				}
 			}
 		}
 	}
@@ -307,14 +309,16 @@ func (h *hub) modify(host, op string, roots workspace.Specs) error {
 		return err
 	}
 	if op == "remove" || op == "revoke" {
-		delete(r.closedScopes, d.ID)
 		if cancel, ok := h.busy.Load(host); ok {
 			cancel.(context.CancelFunc)()
 		}
-		r.retireLocked(host)
-		if s := r.byHost[host]; s != nil {
-			r.finishLocked(s, "closed")
+		r.retireDeviceLocked(host, d.ID)
+		for key := range r.closedScopes {
+			if strings.HasPrefix(key, d.ID+"/") {
+				delete(r.closedScopes, key)
+			}
 		}
+		r.finishAllLocked(host, "closed")
 		if op == "remove" && d.SSH != nil {
 			if removeErr := os.Remove(h.hostKeys(d)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				return errors.Join(err, removeErr)

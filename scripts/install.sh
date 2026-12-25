@@ -69,6 +69,9 @@ trap cleanup EXIT
 start=$(awk '/^__REMOTE_DEV_ARCHIVE__$/ { print NR+1; exit }' "$0")
 [[ -n $start ]] || die "missing payload"
 tail -n +"$start" "$0" > "$tmp/pkg"
+if [[ $0 == /proc/self/fd/9 ]]; then
+    exec 9<&-
+fi
 echo "@SHA256@  $tmp/pkg" | sha256sum -c - >/dev/null
 tar -xzf "$tmp/pkg" -C "$tmp"
 (

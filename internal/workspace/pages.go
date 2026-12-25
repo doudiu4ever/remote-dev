@@ -17,10 +17,10 @@ import (
 // connections. It is single-use, tied to the original input and expires idle.
 // Pull only runs during an RPC; no scan continues in the background.
 type PageStore struct {
-	mu       sync.Mutex
-	idle     map[string]*cursor
-	closed   bool
-	reserved int // idle and currently resuming cursors
+	mu     sync.Mutex
+	idle   map[string]*cursor
+	closed bool
+	slots  chan struct{} // shared by idle and resuming cursors across scopes
 }
 
 type cursor struct {
@@ -32,8 +32,15 @@ type cursor struct {
 	reserved bool
 }
 
-func NewPageStore() *PageStore { return &PageStore{idle: make(map[string]*cursor)} }
-func (p *PageStore) Close()    { p.clear(true) }
+func NewPageStore() *PageStore {
+	return &PageStore{idle: make(map[string]*cursor), slots: make(chan struct{}, 12)}
+}
+
+// Scope creates an isolated cursor namespace with the same Worker limit.
+func (p *PageStore) Scope() *PageStore {
+	return &PageStore{idle: make(map[string]*cursor), slots: p.slots}
+}
+func (p *PageStore) Close() { p.clear(true) }
 
 // Reset drops expired grants while the Worker holds its exclusive project lock.
 func (p *PageStore) Reset() { p.clear(false) }
@@ -44,7 +51,7 @@ func (p *PageStore) clear(closeStore bool) {
 	p.closed = p.closed || closeStore
 	for token, c := range p.idle {
 		delete(p.idle, token)
-		p.reserved--
+		<-p.slots
 		c.timer.Stop()
 		c.stop()
 	}
@@ -65,11 +72,15 @@ func (p *PageStore) take(token string, key any) *cursor {
 func (p *PageStore) save(c *cursor) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || !c.reserved && p.reserved >= 12 {
+	if p.closed {
 		return "", ErrBusy
 	}
 	if !c.reserved {
-		p.reserved++
+		select {
+		case p.slots <- struct{}{}:
+		default:
+			return "", ErrBusy
+		}
 		c.reserved = true
 	}
 	token := rand.Text()
@@ -85,9 +96,7 @@ func (p *PageStore) save(c *cursor) (string, error) {
 func (p *PageStore) finish(c *cursor) {
 	c.stop()
 	if c.reserved {
-		p.mu.Lock()
-		p.reserved--
-		p.mu.Unlock()
+		<-p.slots
 	}
 }
 

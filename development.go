@@ -27,26 +27,36 @@ import (
 
 // State is owned by the granted Worker, not the requesting MCP transport.
 type development struct {
-	minStart  atomic.Uint64 // reset when a new keeper owner supersedes in-flight calls
-	keep      keeperClient
-	terminals *jobs.Terminals
-	access    string
-	cancel    context.CancelFunc
-	tasks     jobs.Manager
-	edits     chan struct{}
-	patches   checkpoint.Pages
-	uploads   map[string]*transfer
-	ops       sync.Mutex // pending IDs, completed receipts and upload map changes
-	receipts  []receipt
-	pending   map[string]bool
+	minStart    atomic.Uint64 // reset when a new keeper owner supersedes in-flight calls
+	keep        keeperClient
+	terminals   *jobs.Terminals
+	access      string
+	cancel      context.CancelFunc
+	tasks       jobs.Manager
+	edits       chan struct{}
+	sharedEdits chan struct{}
+	patches     checkpoint.Pages
+	uploadSlots chan struct{}
+	uploads     map[string]*transfer
+	ops         sync.Mutex // pending IDs, completed receipts and upload map changes
+	receipts    []receipt
+	pending     map[string]bool
 }
 
 func newDevelopment(parent context.Context, access string) *development {
 	ctx, cancel := context.WithCancel(parent)
 	return &development{
-		access: access, edits: make(chan struct{}, 1),
+		access: access, edits: make(chan struct{}, 1), uploadSlots: make(chan struct{}, 4),
 		tasks: jobs.Manager{Lifetime: ctx}, cancel: cancel,
 	}
+}
+
+// Cross-conversation serialization only covers actual project mutations.
+func (d *development) projectQueue() chan struct{} {
+	if d.sharedEdits != nil {
+		return d.sharedEdits
+	}
+	return d.edits
 }
 
 // A rejected root switch must leave both sets of logs readable.
@@ -158,6 +168,7 @@ type receipt struct {
 	out                 devResult
 }
 type transfer struct {
+	slots        chan struct{}
 	tool, hash   string
 	size, offset int
 	f            *os.File
@@ -169,6 +180,7 @@ func (u *transfer) close() {
 		u.timer.Stop()
 	}
 	u.f.Close()
+	<-u.slots
 }
 
 const partSize = 24 << 10
@@ -309,18 +321,22 @@ func (d *development) accept(key string, p editPart) (*workspace.Mutation, int, 
 		if p.Offset != 0 {
 			return nil, 0, workspace.ErrConflict
 		}
-		if len(d.uploads) >= 4 {
+		select {
+		case d.uploadSlots <- struct{}{}:
+		default:
 			return nil, 0, workspace.ErrBusy
 		}
 		f, e := os.CreateTemp("", "remote-dev-edit-")
 		if e != nil {
+			<-d.uploadSlots
 			return nil, 0, e
 		}
 		if e = os.Remove(f.Name()); e != nil {
 			f.Close()
+			<-d.uploadSlots
 			return nil, 0, e
 		}
-		u = &transfer{tool: p.Tool, hash: p.Hash, size: p.Size, f: f}
+		u = &transfer{slots: d.uploadSlots, tool: p.Tool, hash: p.Hash, size: p.Size, f: f}
 		d.ops.Lock()
 		if d.uploads == nil {
 			d.uploads = make(map[string]*transfer)
@@ -388,7 +404,7 @@ func (d *development) dispatch(ctx context.Context, root *os.Root, alias string,
 	if !allowed(d.access, c.Tool) {
 		return out, workspace.ErrAccess
 	}
-	if c.retainedStart() && c.StartGeneration < d.minStart.Load() {
+	if (c.retainedStart() || c.Tool == "exec_command") && c.StartGeneration < d.minStart.Load() {
 		return out, workspace.ErrBusy
 	}
 	switch c.Tool {
@@ -493,6 +509,14 @@ func (d *development) dispatch(ctx context.Context, root *os.Root, alias string,
 			return out, e
 		}
 	}
+	if d.sharedEdits != nil && (c.Tool == "upload_edit" || c.Tool == "write_file" || c.Tool == "edit_file" || c.Tool == "apply_patch") {
+		select {
+		case d.sharedEdits <- struct{}{}:
+			defer func() { <-d.sharedEdits }()
+		case <-ctx.Done():
+			return out, ctx.Err()
+		}
+	}
 	if c.Tool == "upload_edit" {
 		if c.Part == nil {
 			return out, workspace.ErrEdit
@@ -588,6 +612,7 @@ func safeDevError(err error) error {
 func registerWorkerDevelopment(s *mcp.Server, w *projects) {
 	mcp.AddTool(s, &mcp.Tool{Name: "develop", Description: "Perform a scoped operation under the current grant."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in workerRequest[devCall]) (*mcp.CallToolResult, devResult, error) {
+			w := w.forGrant(in.Grant)
 			slots := w.slots.regular
 			if in.Input.cancellation() {
 				slots = w.slots.cancellation
@@ -612,7 +637,7 @@ func (r *registry) callDev(ctx context.Context, loc projectRef, c devCall) (devR
 	if err != nil {
 		return zero, err
 	}
-	if c.retainedStart() {
+	if c.retainedStart() || c.Tool == "exec_command" {
 		l.starts.Add(1)
 		defer l.starts.Add(-1)
 		c.StartGeneration = l.startGeneration.Load()
@@ -632,11 +657,23 @@ func (r *registry) callDev(ctx context.Context, loc projectRef, c devCall) (devR
 	if c.Query == nil && c.Tool != "list_tasks" && c.Tool != "terminal" && !operationID.MatchString(c.ID) {
 		return zero, workspace.ErrEdit
 	}
-	slots := l.workspaceCalls
-	if c.cancellation() {
-		slots = l.cancelCalls
+	activity := admittedCall
+	if c.Tool == "operation_status" || c.Query != nil || c.Terminal != nil && c.Terminal.ID != "" {
+		activity = lookupCall
+		if c.cancellation() || c.Terminal != nil && c.ID != "" {
+			activity = mutationByID
+		}
 	}
-	raw, err := l.callWithSlots(ctx, "develop", req, slots)
+	kind, slots := pendingRequest, l.workspaceCalls
+	if c.cancellation() {
+		kind, slots = cancelRequest, l.cancelCalls
+	}
+	release, err := r.admitLink(ctx, w.Host, l, kind)
+	if err != nil {
+		return zero, err
+	}
+	defer release()
+	raw, err := l.callWithSlots(ctx, "develop", req, slots, activity)
 	if errors.Is(err, workspace.ErrBusy) {
 		// Admission failed before the request was sent.
 		return zero, err
@@ -666,6 +703,9 @@ func (r *registry) callDev(ctx context.Context, loc projectRef, c devCall) (devR
 			return zero, fmt.Errorf("op_id=%s %w", c.ID, err)
 		}
 		return zero, err
+	}
+	if activity != admittedCall && l.activity != nil {
+		l.activity.touch()
 	}
 	return devReply{w, data}, nil
 }

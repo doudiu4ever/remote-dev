@@ -97,6 +97,7 @@ func (r *registry) terminal(ctx context.Context, in terminalParams) (devReply, e
 	if err != nil || in.Yield == 0 {
 		return out, err
 	}
+	defer r.usingProject(ctx, loc)()
 	window := time.Duration(in.Yield) * time.Millisecond
 	deadline := time.Now().Add(window)
 	wait, cancel := context.WithDeadline(ctx, deadline)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,7 +64,19 @@ func gitCLI(ctx context.Context, args []string) error {
 		(review && (q != (checkpoint.Request{Action: q.Action, Repo: q.Repo}) || !(checkpoint.Request{Action: "status", Repo: q.Repo}).Valid())) {
 		return errors.New(usage)
 	}
-	conn, err := localConn(ctx, *dir)
+	var conn net.Conn
+	var err error
+	if review && *workspaceID != "" {
+		conn, err = dialLocalSocket(ctx, *dir, adminName)
+		if err == nil {
+			err = exchangeReview(ctx, conn, *host, *workspaceID)
+			if err != nil {
+				conn.Close()
+			}
+		}
+	} else {
+		conn, err = localConn(ctx, *dir)
+	}
 	if err != nil {
 		return err
 	}
@@ -73,7 +86,7 @@ func gitCLI(ctx context.Context, args []string) error {
 		return err
 	}
 	defer c.Close()
-	w, err := invoke[handleInfo](ctx, c, "open_workspace", openRoot{*host, *root})
+	w, err := invoke[handleInfo](ctx, c, "open_workspace", cliRoot{*host, *root})
 	if err != nil {
 		return err
 	}

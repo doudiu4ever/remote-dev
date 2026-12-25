@@ -414,7 +414,7 @@ func TestPackageRollback(t *testing.T) {
 			writeDualRelease(t, dir)
 			out := filepath.Join(dir, "installer.bin")
 			archive := filepath.Join(dir, "installer.tar.gz")
-			for _, file := range []string{archive, archive + ".sha256", out} {
+			for _, file := range []string{archive, archive + ".sha256", out + ".sha256", out} {
 				if file == out && test == "invalid destination" {
 					if err := os.Mkdir(out, 0700); err != nil {
 						t.Fatal(err)
@@ -442,7 +442,7 @@ exec "$SYSTEM_MV" "$@"
 			if err == nil || !(strings.Contains(string(msg), "rename refused") || strings.Contains(string(msg), "invalid package destination")) {
 				t.Fatalf("unexpected result %s %v", msg, err)
 			}
-			for _, file := range []string{archive, archive + ".sha256", out} {
+			for _, file := range []string{archive, archive + ".sha256", out + ".sha256", out} {
 				if file == out && test == "invalid destination" {
 					continue
 				}

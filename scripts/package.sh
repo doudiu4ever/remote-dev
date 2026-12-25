@@ -32,8 +32,10 @@ cat "$tmp/data" >> "$tmp/installer"
 # the Worker enrollment installer. Publish both next to the .bin asset.
 archive="${2%.bin}.tar.gz"
 printf '%s  %s\n' "${sum%% *}" "${archive##*/}" > "$tmp/checksum"
-assets=("$archive" "$archive.sha256" "$2")
-sources=(data checksum installer)
+installer_sum=$(sha256sum "$tmp/installer")
+printf '%s  %s\n' "${installer_sum%% *}" "${2##*/}" > "$tmp/installer-checksum"
+assets=("$archive" "$archive.sha256" "$2.sha256" "$2")
+sources=(data checksum installer-checksum installer)
 # Serialize preflight, replacement and any EXIT rollback for this directory.
 exec {publish_fd}<"$dest"
 flock -x "$publish_fd"

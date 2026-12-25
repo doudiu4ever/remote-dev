@@ -1212,7 +1212,7 @@ func TestUpgradeRequiresLivePeer(t *testing.T) {
 			defer cs.Close()
 			p.base = &link{session: cs}
 		}
-		start := h.upgrade(t.Context(), d, "", nil, nil)
+		start := h.upgrade(t.Context(), d, adminRequest{}, nil)
 		wait, done := context.WithTimeout(t.Context(), 20*time.Millisecond)
 		finish := h.replacement(wait, d.Host, nil, p.version, p.hash)
 		done()
@@ -1242,15 +1242,21 @@ esac
 	p := h.r.peers[d.Host]
 	s := &hubSession{ctx: t.Context(), live: &link{}}
 	h.r.byHost[d.Host] = s
-	if err := h.upgradeSSH(t.Context(), d, "", nil, nil); err == nil || !strings.Contains(err.Error(), "SSH install failed") {
+	if err := h.upgrade(t.Context(), d, adminRequest{}, nil); err == nil || !strings.Contains(err.Error(), "SSH install failed") {
 		t.Fatal("matching process hid missing executable or upload failure", err)
 	}
 	t.Setenv("INSTALLED_HASH", hash)
-	if err := h.upgradeSSH(t.Context(), d, "", nil, nil); err != nil {
+	if err := h.upgrade(t.Context(), d, adminRequest{}, nil); err != nil {
 		t.Fatal("matching executable and live peer should skip restart", err)
 	}
+	// During multi-session restoration, the representative can still be
+	// waiting for its directory while another grant uses this SSH peer.
+	s.live = nil
+	if err := h.upgrade(t.Context(), d, adminRequest{}, nil); err != nil {
+		t.Fatal("same-build verification depended on the representative's grant", err)
+	}
 	p.ctx = stopped
-	if err := h.upgradeSSH(t.Context(), d, "", nil, nil); err == nil {
+	if err := h.upgrade(t.Context(), d, adminRequest{}, nil); err == nil {
 		t.Fatal("disconnected SSH peer reported success")
 	}
 }
@@ -1340,7 +1346,7 @@ func TestLongUpgradeUsesProgress(t *testing.T) {
 		defer stop()
 		p := &peer{ctx: peerCtx, cancel: stop, ready: true, hash: old.Hash, version: old.Version, base: &link{session: cs, status: status{Host: "test"}}}
 		r.peers["test"] = p
-		err = h.upgrade(ctx, d, "", nil, func() error { return nil })
+		err = h.upgrade(ctx, d, adminRequest{progress: func() error { return nil }}, nil)
 		if err == nil || !strings.Contains(err.Error(), "not yet valid") || peerCtx.Err() != nil || r.peer("test") != p {
 			t.Fatal("deferred renewal must not activate or disconnect", err)
 		}
@@ -1442,7 +1448,7 @@ func TestTrialCannotRestoreClosedGrant(t *testing.T) {
 	if err = h.r.resetPeer(p); err != nil {
 		t.Fatal(err)
 	}
-	if candidate, err := h.r.prepareTrial(p, stale, roots); err != nil || candidate != nil {
+	if candidate, err := h.r.prepareTrial(p, []*hubSession{stale}, map[*hubSession]workspace.Specs{stale: roots}); err != nil || len(candidate) != 0 {
 		t.Fatal("closed authorization sent to candidate", err)
 	}
 }

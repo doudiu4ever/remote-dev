@@ -261,7 +261,7 @@ func developmentCLI(ctx context.Context, op string, args []string) error {
 			out, err = invokeWithin[devReply](ctx, c, tool, in, wait)
 		}
 	} else {
-		w, e := invoke[handleInfo](ctx, c, "open_workspace", openRoot{host, alias})
+		w, e := invoke[handleInfo](ctx, c, "open_workspace", cliRoot{host, alias})
 		if e != nil {
 			return e
 		}

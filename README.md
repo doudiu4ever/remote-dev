@@ -1,10 +1,12 @@
 # remote-dev
 
-在开发机上运行一个 Hub，让本地 Agent 通过同一个 stdio MCP 服务访问多台 Linux 机器上的项目。开发机能登录目标机时用 SSH 自动部署。只能出网的目标机用离线包安装，Worker 主动连接 Hub。
+在开发机上运行一个 Hub，让本地 Agent 通过同一个 stdio MCP 服务访问多台 Linux 机器上的项目。开发机能登录目标机时用 SSH 自动部署。只能出网的目标机用在线脚本或离线包安装，Worker 主动连接 Hub。
 
-**0.8.0** 新增远程 Git 检查点、变更查看、项目规范发现与独立审核入口。支持远端文件编辑、独立命令、多个持续终端、真人接管和临时断网后恢复任务。SSH 和反向 mTLS 共用同一套工具。默认只读，管理者按会话开启编辑或执行权限。请使用配套版本的 Hub、Worker 和 CLI。
+**0.9.0** 支持同机多对话、对话内变更权限、用户服务和故障诊断。保留远程 Git 检查点、变更查看、项目规范发现与独立审核入口。支持远端文件编辑、独立命令、多个持续终端、真人接管和临时断网后恢复任务。SSH 和反向 mTLS 共用同一套工具。默认只读，管理者按会话开启编辑或执行权限。请使用配套版本的 Hub、Worker 和 CLI。
 
-[远程开发用法](#8-远程开发) · [产品路线](docs/roadmap.md) · [终端与恢复](#9-持续终端和断网恢复) · [Git 与审核](#10-git-检查点与审核) · [本轮范围](docs/checkpoints.md) · [设备管理任务](docs/device-management.md) · [架构](docs/architecture.md) · [验证记录](docs/validation.md)
+[远程开发用法](#8-远程开发) · [产品路线](docs/roadmap.md) · [终端与恢复](#9-持续终端和断网恢复) · [Git 与审核](#10-git-检查点与审核) · [安装与运维](docs/operations.md) · [本轮范围](docs/productization.md) · [设备管理任务](docs/device-management.md) · [架构](docs/architecture.md) · [验证记录](docs/validation.md)
+
+使用 dev-tool 0.4.0 时，可以直接说“打开 build 的 api 项目，只读查看”。插件先检查本地环境，得到授权后再安装、启动服务和登记。手工操作见下文。独立 CLI 示例使用本地 CLI 会话，要为插件授权，请按[绑定对话](docs/operations.md#绑定对话)添加 `--conversation`。
 
 ## 1. 准备程序
 
@@ -18,16 +20,18 @@ remote-dev demo
 
 版本号须为 1 至 64 字节的单行 UTF-8 文本，不能包含首尾空白。`VERSION` 文件末尾的换行不计入长度。构建、打包、加载发布目录和配对都会检查版本号。交叉编译时校验程序在开发机上运行。
 
-- 手动指定版本可用 `make package VERSION=0.8.0-test`。命令行 `VERSION=` 优先，GNU Make 会在校验前去掉等号后的前导空格和制表符，例如 `'VERSION= alpha'` 等同于 `VERSION=alpha`。美元符号用 shell 单引号保留，例如 `make package 'VERSION=a$b'`。
+- 手动指定版本可用 `make package VERSION=0.9.0-test`。命令行 `VERSION=` 优先，GNU Make 会在校验前去掉等号后的前导空格和制表符，例如 `'VERSION= alpha'` 等同于 `VERSION=alpha`。美元符号用 shell 单引号保留，例如 `make package 'VERSION=a$b'`。
 - 脚本从外部读取版本时，请用 `REMOTE_DEV_VERSION="$label" make package` 原样传入，避免误覆盖同名包。可先用 `REMOTE_DEV_VERSION="$label" make check-version` 校验。空值或带首尾空白的值会被拒绝。
 
 版本号含空格或制表符时，Go 链接参数不能同时容纳单、双引号，这种组合会在编译前被拒绝。制作安装包时，仅在输出文件名中将 `%` 和 `/` 分别编码为 `%25` 和 `%2F`，程序与清单保留原版本。
 
-ARM64 开发机改用 `bin/arm64`。构建输出目录 `OUT` 默认为 `bin`，显式空值会被拒绝。保留整个输出目录，其中包含两个架构的程序、`checksums.sha256` 和 `VERSION`。`make package` 在编译前检查这四个输出，已有的文件必须是普通文件。构建和离线打包都会拒绝这些文件本身是符号链接的情况。打包前会核对两个架构的校验清单和程序内容。发布附件时锁定输出目录，并行编译请分别指定独立的 `OUT`。`dist/remote-dev-v0.8.0-linux.bin` 是两种架构通用的自解压安装包，可复用，内不含设备邀请。演示使用本机临时 SSH 服务及反向设备，需要 OpenSSH 客户端。
+ARM64 开发机改用 `bin/arm64`。构建输出目录 `OUT` 默认为 `bin`，显式空值会被拒绝。保留整个输出目录，其中包含两个架构的程序、`checksums.sha256` 和 `VERSION`。`make package` 在编译前检查这四个输出，已有的文件必须是普通文件。构建和离线打包都会拒绝这些文件本身是符号链接的情况。打包前会核对两个架构的校验清单和程序内容。发布附件时锁定输出目录，并行编译请分别指定独立的 `OUT`。`dist/remote-dev-v0.9.0-linux.bin` 是两种架构通用的自解压安装包，可复用，内不含设备邀请。演示使用本机临时 SSH 服务及反向设备，需要 OpenSSH 客户端。
 
-`make test` 执行模块验证、vet 和三轮竞态测试。每个包的三轮测试共用 4 分钟时限。`make test-nat` 在独立命名空间模拟静默断网和自动恢复，需要权限及依赖，见[验证记录](docs/validation.md)。
+`make test` 执行模块验证、vet 和三轮竞态测试。每轮独立运行，每个包每轮限时 4 分钟，任一轮失败即停止。`make test-nat` 在独立命名空间模拟静默断网和自动恢复，需要权限及依赖，见[验证记录](docs/validation.md)。
 
 ## 2. 创建 Hub
+
+以下示范前台运行。首次使用普通后台可将最后一行替换为 `remote-dev start --mode background --listen 127.0.0.1:9443`。仅 SSH 时用 `remote-dev start --mode background --listen off`。需要登录自启时，先单独确认再选择 systemd 或 auto。管理、日志和修复见[安装与运维](docs/operations.md)。
 
 ```bash
 export REMOTE_DEV_DIR="$HOME/.remote-dev-hub"
@@ -64,7 +68,9 @@ remote-dev device invite edge-a --to 192.0.2.30:9443 --ttl 24h --root api=/srv/a
 默认保存为 `edge-a.invite`，不覆盖旧文件。可用 `--out FILE` 指定路径。默认自动审批，请通过可信渠道分别将邀请和已核实来源的安装包送到目标机。邀请等同配对权限，切勿提交到 Git。目标机本地生成私钥。
 
 ```bash
-bash remote-dev-v0.8.0-linux.bin --invite edge-a.invite --mode systemd --user developer
+bash remote-dev-v0.9.0-linux.bin --invite edge-a.invite --mode systemd --user developer
+# 或使用可信版本的在线脚本，下载并校验已发布的 .bin
+bash install-online.sh --invite edge-a.invite --mode background
 ```
 
 | 模式 | 使用方法 |
@@ -94,20 +100,20 @@ remote-dev list
 remote-dev probe --host edge-a
 ```
 
-`device list` 展示全部设备，`online` 表示已连接并完成就绪确认，`build_sha256` 为最近确认的程序摘要，`authorized` 表示存在会话。`list` 和 MCP 只列出当前可用且有授权的设备。每台设备只有一个活动会话。用 `session show ID` 查看详情，`session wait ID --timeout 15s` 等待上线。等待超时不会撤销会话。`session list --all` 同时列出本次运行中最近 64 条结束记录。
+`device list` 展示全部设备，`online` 表示已连接并完成就绪确认，`build_sha256` 为最近确认的程序摘要，`authorized` 表示存在会话。`list` 和 MCP 只列出当前可用且有授权的设备。每台设备可供多个对话使用，每个对话对该设备最多有一份活动授权。用 `session show ID` 查看详情，`session wait ID --timeout 15s` 等待上线。等待超时不会撤销会话。`session list --all` 同时列出本次运行中最近 64 条结束记录。
 
-- `session close ID` 立即撤销授权。SSH 连接断开，反向设备保留待命连接。关闭曾上线的 SSH 执行会话时，CLI 在标准错误中提示无法确认远端命令是否全部退出。Hub 在这类连接结束时也会记录提示。关闭反向执行会话时，Hub 异步确认清理结果。未收到撤权回执或远端报告停止失败时，Hub 日志会标明主机和会话 ID。若有命令在运行，请在目标机核实进程。按旧 ID 关闭不影响新会话。再次执行 `session open --host NAME` 使用保存的设备配置。
+- `session close ID` 立即撤销授权。最后一个 SSH 会话关闭后才断开物理连接，反向设备保留待命连接。关闭曾上线的 SSH 执行会话时，CLI 在标准错误中提示无法确认远端命令是否全部退出。Hub 在这类连接结束时也会记录提示。关闭反向执行会话时，Hub 异步确认清理结果。未收到撤权回执或远端报告停止失败时，Hub 日志会标明主机和会话 ID。若有命令在运行，请在目标机核实进程。按旧 ID 关闭不影响新会话。再次执行 `session open --host NAME` 使用保存的设备配置。
 - 临时断网后自动退避重连。开机时若本地时间早于证书生效时间，Worker 会等待并重试验证。同一 Hub 保留有效的会话授权，恢复连接会更换工作区句柄。反向设备离线且所有可重连证书都已过期时，会话转为 `expired`，需重新配对。同一私有目录一次只能运行一个 Hub，重启前等待旧进程退出。Hub 重启保留设备和默认目录，需重新开会话。反向 Worker 会自动回到待命状态。
-- 有运行中的持续终端或续跑命令时，切换构建会列出阻塞 ID 并拒绝，先关闭终端、等待命令结束或取消。相同构建仍可检查和修复。`device upgrade NAME` 主动部署 Hub 发布目录的版本，或通过 `--bin-dir DIR` 指定另一套本地发布目录。显式传入空目录参数会在 CLI 连接 Hub 前被拒绝。SSH 需要可登录，反向设备需要在线。先核验包和目标架构。SSH 每个不同的构建保留一份 `remote-dev.<SHA-256>` 文件，新进程通过探测和目录校验后才接手。即使升级到当前运行的同一构建，也会检查磁盘程序的执行权限和摘要，必要时补传，保留原在线会话。可根据 `device show` 的 `build_sha256` 核对当前版本。反向 Worker 升级到同一构建时也会核对安装程序，必要时用经校验的当前程序恢复原入口。切换到其他构建时，在激活前先检查能否回滚到当前程序。激活后由 Hub 校验运行中的版本、摘要和授权目录，候选程序在替换前验证失败时自动回滚。程序已切换但目录同步失败时，命令会报告持久化错误。反向设备在下次重连时重试同步。升级会中断在途请求，不自动重放，成功后复用仍有效的会话授权。请核对设备版本和探测结果。
+- 任一会话有运行中的持续终端、普通命令或续跑命令时，切换构建会列出阻塞 ID 并拒绝，先关闭终端、等待命令结束或取消。相同构建仍可检查和修复。`device upgrade NAME` 主动部署 Hub 发布目录的版本，或通过 `--bin-dir DIR` 指定另一套本地发布目录。显式传入空目录参数会在 CLI 连接 Hub 前被拒绝。SSH 需要可登录，反向设备需要在线。先核验包和目标架构。SSH 每个不同的构建保留一份 `remote-dev.<SHA-256>` 文件，新进程通过探测和目录校验后才接手。即使升级到当前运行的同一构建，也会检查磁盘程序的执行权限和摘要，必要时补传，保留原在线会话。可根据 `device show` 的 `build_sha256` 核对当前版本。反向 Worker 升级到同一构建时也会核对安装程序，必要时用经校验的当前程序恢复原入口。切换到其他构建时，在激活前先检查能否回滚到当前程序。激活后由 Hub 校验运行中的版本、摘要和授权目录，候选程序在替换前验证失败时自动回滚。程序已切换但目录同步失败时，命令会报告持久化错误。反向设备在下次重连时重试同步。升级会中断在途请求，不自动重放，成功后复用仍有效的会话授权。请核对设备版本和探测结果。
 - `device revoke NAME` 停用设备并撤销会话。`device remove NAME` 删除登记并释放名称。移除登记不卸载远端程序，也不会清理用户自己的 SSH 配置。重装服务前请在目标机停用并移除旧服务，确认安装目录归属后再处理。
 
 ## 6. 配置 Agent
 
 可以通过 [ai-marketplace 的 dev-tool](https://github.com/doudiu4ever/ai-marketplace) 使用远程开发 Skill 和配套 MCP。开发机安装脚本使用 Python 3.9+。在插件目录用 `python3 scripts/remote_dev.py check` 检查环境。已有程序可配置绝对路径 REMOTE_DEV_BIN，Hub 目录由 REMOTE_DEV_DIR 指定。也可直接配置下面的独立入口，避免重复注册。
 
-`make package` 还生成开发机用的 `dist/remote-dev-v0.8.0-linux.tar.gz` 及同名 `.sha256`，内容与 Worker 包使用同一套双架构程序。把两份文件一起交给离线安装脚本。正式发布时将它们作为同一版本的 Release 附件上传。插件以 `remote-dev mcp --check --dir DIR` 验证本地 Hub 握手和版本。开发构建未发布时使用本地包。
+`make package` 还生成开发机用的 `dist/remote-dev-v0.9.0-linux.tar.gz` 及同名 `.sha256`，内容与 Worker 包使用同一套双架构程序。把两份文件一起交给离线安装脚本。正式发布时将它们作为同一版本的 Release 附件上传。插件以 `remote-dev mcp --check --dir DIR` 验证本地 Hub 握手和版本。开发构建未发布时使用本地包。
 
-管理 CLI 通过 `admin.sock` 操作 Hub，MCP 使用 `agent.sock`，两者权限均为 0600。仅适用于同一受信系统用户。具有该用户本地执行权限的程序也可以操作管理 CLI。以下 Codex 示例请换成实际绝对路径。
+管理 CLI 通过 `admin.sock` 操作 Hub，插件与独立 MCP 通过 `chat.sock` 分别验证对话，CLI 通过 `agent.sock` 访问自己的会话，套接字权限均为 0600。仅适用于同一受信系统用户。具有该用户本地执行权限的程序也可以操作管理 CLI。以下 Codex 示例请换成实际绝对路径。
 
 ```toml
 [mcp_servers.remote_dev]
@@ -115,7 +121,7 @@ command = "/opt/remote-dev/bin/amd64/remote-dev"
 args = ["mcp", "--dir", "/home/dev/.remote-dev-hub"]
 ```
 
-每个 Agent 只需注册一次，无需随设备增删重启。Hub 重启后重新连接本地适配器。
+独立入口每个对话独占一个进程，从其标准错误取得 `--conversation` 所需的公开标识后授权。宿主会跨对话共用进程时请使用 dev-tool。Hub 重启后独立入口需要重连，插件可直接复查，均需重新授权。只在可信的独占客户端中显式追加 `--cli-session` 才能沿用 CLI 的授权。
 
 ## 7. 工作区与读取
 
@@ -147,6 +153,8 @@ remote-dev search --host build --root api --path src --query '^func ' \
 
 ### MCP
 
+独立 MCP 使用下面的参数。通过 dev-tool 调用时，先用 remote_dev_setup 的 begin 取得私有 conversation，所有开发工具的最外层参数都附带这个值。授权命令只用公开 binding。见[绑定对话](docs/operations.md#绑定对话)。
+
 1. 通过 `list_hosts` 确认目标。每页最多 64 台，若有 `next_cursor`，将它作为 `cursor` 继续查询。CLI 的 `list` 自动合并各页。调用 `list_roots({"host":"build"})` 获取别名。
 2. 调用 `open_workspace({"host":"build","root":"api"})`，保存响应中的 `workspace`。CLI 在每次操作时自动执行此步。
 3. 将下列示例中的 HANDLE 换成该值。可附加匹配的 host。工作区随连接失效，重连后重新列出项目并打开。不要继续使用旧游标和旧偏移量。
@@ -172,11 +180,11 @@ remote-dev search --host build --root api --path src --query '^func ' \
 
 ### 授权和一次开发流程
 
-`session open` 和 SSH 的 `device add` 都可选择 `--writable`（文件读写）或 `--exec`（文件读写及命令）。二者互斥，权限适用于该设备此次会话的所有目录，临时重连和更换目录保留权限。需要变更权限时先用 `session list` 核对 ID，再 `session close ID` 并重新打开。新会话默认只读。
+`session open` 和 SSH 的 `device add` 都可选择 `--writable`（文件读写）或 `--exec`（文件读写及命令）。二者互斥，权限适用于该设备此次会话的所有目录，临时重连和更换目录保留权限。需要变更权限时先用 `session show SESSION_ID` 核对设备、对话和全部项目。仅给部分目录升权时，先获准[缩小范围并复核](docs/operations.md)，再用 `session access NAME --session SESSION_ID --generation N --access write` 调整。N 为核实的 generation，变更被拒绝时请重新检查。对话授权需同时提供对应的 `--conversation`，调整对话目录时也须指定获准的会话 ID 与代次。成功后重新打开工作区。新会话默认只读。
 
 **反向设备升级与容器部署**　从 0.5.0 原地升级会替换 Worker 文件，已经运行的旧监护进程仍使用旧的停机逻辑。请先关闭旧会话，在设备待命时运行 `device upgrade NAME`，确认升级完成，再按原安装方式在目标机停止并重新启动 `remote-dev reverse --dir DIR`。使用 systemd 时重启对应的服务。后台模式先核对 `worker.pid` 和进程身份，重新启动后更新 PID 文件。新监护启动前仍可读取和编辑，但会拒绝 `--exec`。在容器中运行反向设备时，请用能够回收孤儿进程的 init，例如容器运行时的 `--init`。反向监护作为 PID 1 时不接受执行授权。
 
-**仅向可信程序授予执行权限。** 同一 Hub 下的 Agent 共享授权。命令以 SSH 登录用户或反向 Worker 账号执行，可能是 root。项目目录仅规定初始工作位置，命令可以读写该账号能访问的其他目录、凭据和网络。建议用独立低权限账号或容器，并检查即将执行的项目脚本。MCP 不接管 Agent 自带的本地命令。请指定目标主机和项目，并要求 Agent 在该工作区内调用远程工具。
+**仅向可信程序授予执行权限。** 各对话分别授权，底层文件和系统账号依然共享。命令以 SSH 登录用户或反向 Worker 账号执行，可能是 root。项目目录仅规定初始工作位置，命令可以读写该账号能访问的其他目录、凭据和网络。建议用独立低权限账号或容器，并检查即将执行的项目脚本。MCP 不接管 Agent 自带的本地命令。请指定目标主机和项目，并要求 Agent 在该工作区内调用远程工具。
 
 假设已登记 build、当前没有活动会话、远端有 Go 项目和 Go 工具链。在开发机运行以下命令，文件写在远端，`--file` 则读取开发机文件，默认从标准输入读取。
 
@@ -242,6 +250,8 @@ remote-dev terminal run ID --yield-time 1s -- 'read -rp "Continue? " answer'
 remote-dev terminal write ID -- $'yes\n'
 remote-dev terminal resize ID --rows 40 --cols 100
 remote-dev terminal attach ID
+# 对话终端由管理员核实所属会话及终端后，在交互终端执行
+remote-dev terminal attach ID --session SESSION_ID
 remote-dev terminal close ID
 ```
 

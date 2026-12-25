@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -43,7 +44,7 @@ func terminalCLI(ctx context.Context, args []string) error {
 		}
 		q.ID, args = args[0], args[1:]
 	}
-	var root string
+	var root, sessionID string
 	var wait time.Duration
 	switch q.Action {
 	case "open":
@@ -61,7 +62,15 @@ func terminalCLI(ctx context.Context, args []string) error {
 		fs.BoolVar(&q.Base64, "base64", false, "input is base64")
 	case "run":
 		fs.DurationVar(&wait, "yield-time", 10*time.Second, "wait for command")
-	case "status", "list", "close", "attach":
+	case "attach":
+		fs.Func("session", "administrator takeover of the specific session terminal", func(id string) error {
+			if !tokenPattern.MatchString(id) {
+				return jobs.ErrTerminal
+			}
+			sessionID = id
+			return nil
+		})
+	case "status", "list", "close":
 	default:
 		return jobs.ErrTerminal
 	}
@@ -87,11 +96,27 @@ func terminalCLI(ctx context.Context, args []string) error {
 	} else if fs.NArg() != 0 {
 		return jobs.ErrTerminal
 	}
-	conn, err := localConn(ctx, *dir)
-	if err != nil {
-		return err
+	var conn net.Conn
+	var err error
+	if sessionID != "" {
+		conn, err = dialLocalSocket(ctx, *dir, adminName)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if _, err = exchangeAdmin(ctx, conn, adminRequest{Operation: "takeover", ID: sessionID, TerminalID: q.ID}); err != nil {
+			return err
+		}
+		if err = conn.SetDeadline(time.Time{}); err != nil {
+			return err
+		}
+	} else {
+		conn, err = localConn(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
 	}
-	defer conn.Close()
 	c, err := dialMCP(ctx, stream(conn))
 	if err != nil {
 		return err
@@ -101,7 +126,7 @@ func terminalCLI(ctx context.Context, args []string) error {
 		return attachTerminal(ctx, c, q.ID, os.Stdin, os.Stdout, os.Stderr)
 	}
 	if q.Action == "open" {
-		w, e := invoke[handleInfo](ctx, c, "open_workspace", openRoot{q.Host, root})
+		w, e := invoke[handleInfo](ctx, c, "open_workspace", cliRoot{q.Host, root})
 		if e != nil {
 			return e
 		}

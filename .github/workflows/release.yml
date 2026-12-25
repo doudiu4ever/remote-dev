@@ -1,0 +1,64 @@
+name: Linux release draft
+on:
+  push:
+    tags: ['v[0-9]*']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Validate release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          grep -Fx "var version = \"${GITHUB_REF_NAME#v}\"" routing.go
+          grep -Fx "version=${GITHUB_REF_NAME#v}" scripts/install-online.sh
+          test -z "$(gofmt -l .)"
+          for script in scripts/*.sh; do bash -n "$script"; done
+      - run: make test
+        env:
+          TMPDIR: /tmp
+      - run: make package
+      - name: Verify both artifacts
+        run: |
+          set -euo pipefail
+          test "$(bin/amd64/remote-dev version)" = "${GITHUB_REF_NAME#v}"
+          bin/amd64/remote-dev demo
+          cd dist
+          for ext in bin tar.gz; do
+            sha256sum -c "remote-dev-$GITHUB_REF_NAME-linux.$ext.sha256"
+          done
+          cp ../scripts/install-online.sh .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/
+          if-no-files-found: error
+  draft:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: dist
+      - name: Create a draft for manual publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prefix="dist/remote-dev-$GITHUB_REF_NAME-linux"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --generate-notes --title "remote-dev $GITHUB_REF_NAME" \
+            "$prefix".{bin,bin.sha256,tar.gz,tar.gz.sha256} dist/install-online.sh

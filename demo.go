@@ -64,7 +64,7 @@ func fixture(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(dir, "ssh.conf")
-	cfg := fmt.Sprintf("Host demo-ssh\n  Hostname 127.0.0.1\n  User tester\n  Port %d\n  IdentityFile %s/sshkey\n  IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile %s/known_hosts\n  GlobalKnownHostsFile /dev/null\n", port, dir, dir)
+	cfg := fmt.Sprintf("Host demo-ssh\n  Hostname 127.0.0.1\n  User tester\n  Port %d\n  IdentityFile %q\n  IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile %q\n  GlobalKnownHostsFile /dev/null\n", port, filepath.Join(dir, "sshkey"), filepath.Join(dir, "known_hosts"))
 	if err = os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		return "", err
 	}
@@ -158,6 +158,14 @@ func demo(parent context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The fixture starts its Worker directly, bypassing device add.
+	// Record the same registration that a second conversation must join.
+	h.r.mu.Lock()
+	err = h.r.saveLocked(d)
+	h.r.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	direct, err := h.reserve(d, d.Roots)
 	if err != nil {
 		return err
@@ -198,7 +206,7 @@ func demo(parent context.Context) error {
 		return err
 	}
 	// Use a separate process as the Agent would, through the actual stdio adapter.
-	cmd := exec.CommandContext(ctx, exe, "mcp", "-dir", hubDir)
+	cmd := exec.CommandContext(ctx, exe, "mcp", "-dir", hubDir, "--cli-session")
 	cmd.Stderr = os.Stderr
 	session, err := dialMCP(ctx, &mcp.CommandTransport{Command: cmd, TerminateDuration: time.Second})
 	if err != nil {
@@ -244,6 +252,21 @@ func demo(parent context.Context) error {
 		seen[host] = v
 		fmt.Printf("PASS %s via %s  %s/%s  generation=%d\n", host, v.Route, v.OS, v.Arch, v.Generation)
 	}
+	owner := digest([]byte("second demo conversation"))
+	second, err := h.join(ctx, d, openOptions{Host: "build", Conversation: owner})
+	if err != nil {
+		return err
+	}
+	sibling := h.r.forOwner(owner).get("build")
+	primary := h.r.get("build")
+	if sibling == nil || primary == nil || sibling.session != primary.session ||
+		sibling.workspaces["demo"].Workspace == primary.workspaces["demo"].Workspace || sibling.probe(ctx) != nil {
+		return errors.New("SSH conversation did not receive an independent project on the same connection")
+	}
+	if _, err = h.r.closeSession(second.ID); err != nil {
+		return err
+	}
+	fmt.Println("PASS independent SSH sessions on one transport")
 	if seen["build"].Instance == seen["edge"].Instance {
 		return errors.New("target identities collided")
 	}

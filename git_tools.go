@@ -39,13 +39,15 @@ func registerGitWorker(s *mcp.Server, w *projects) {
 			if !validJSONText(req.Params.Arguments) || !validRequestJSON(req.Params.Arguments, "project_git") {
 				return nil, checkpoint.Result{}, workspace.ErrAccess
 			}
+			w := w.forGrant(in.Grant)
 			out, err := projectCall(ctx, w, w.slots.regular, in, func(ctx context.Context, root *os.Root, q checkpoint.Request) (checkpoint.Result, error) {
 				if w.dev.access != accessExec {
 					return checkpoint.Result{}, workspace.ErrAccess
 				}
+				queue := w.dev.projectQueue()
 				select {
-				case w.dev.edits <- struct{}{}:
-					defer func() { <-w.dev.edits }()
+				case queue <- struct{}{}:
+					defer func() { <-queue }()
 				case <-ctx.Done():
 					return checkpoint.Result{}, ctx.Err()
 				}
@@ -83,6 +85,11 @@ func (r *registry) callGit(ctx context.Context, in gitInput) (gitReply, error) {
 	if w.Access != accessExec || !in.Valid() {
 		return gitReply{}, errors.New("Git requires exec access and valid arguments")
 	}
+	release, err := r.admitLink(ctx, w.Host, l, pendingRequest)
+	if err != nil {
+		return gitReply{}, err
+	}
+	defer release()
 	raw, err := l.callWorkspace(ctx, "project_git", workerRequest[checkpoint.Request]{l.grant, w.Root, in.Request})
 	if errors.Is(err, workspace.ErrBusy) {
 		return gitReply{}, err

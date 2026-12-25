@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+func (h *hub) open(o openOptions) (sessionInfo, error) {
+	return h.openReverse(h.ctx, o)
+}
+
 // Leave all routes closed until the test uses the real local control socket.
 func newSessionTest(t *testing.T) (context.Context, string, *hub) {
 	t.Helper()

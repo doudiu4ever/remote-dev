@@ -64,6 +64,7 @@ const (
 )
 
 type workerRuntime struct {
+	checks          *sync.Map
 	cleanup         *sync.WaitGroup
 	slots           projectSlots
 	validating      *atomic.Bool
@@ -335,6 +336,7 @@ func serveReverse(ctx context.Context, dir string) error {
 	slots := newProjectSlots()
 	// Redial without waiting for slow project I/O, but give deferred
 	// cleanup from every connection a chance to finish before process exit.
+	var checks sync.Map
 	var cleanup sync.WaitGroup
 	defer func() {
 		done := make(chan struct{})
@@ -355,7 +357,7 @@ func serveReverse(ctx context.Context, dir string) error {
 		}
 		w := &workerRuntime{
 			dir: dir, trial: trialErr == nil, needsSupervisor: needsSupervisor,
-			validating: &validating, slots: slots, cleanup: &cleanup,
+			checks: &checks, validating: &validating, slots: slots, cleanup: &cleanup,
 		}
 		if err := loadJSON(filepath.Join(dir, "device.json"), &w.cred); err != nil {
 			return err

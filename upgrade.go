@@ -273,8 +273,10 @@ func (h *hub) replacement(ctx context.Context, name string, old *peer, want, has
 	for {
 		r := h.r
 		r.mu.RLock()
-		p, s := r.peers[name], r.byHost[name]
-		ok := p != old && r.onlineLocked(name) && (s == nil || s.live != nil)
+		// Readiness confirms the device build. On rollback, individual
+		// projects can still be waiting for a directory retry.
+		p := r.peers[name]
+		ok := p != old && r.onlineLocked(name)
 		r.mu.RUnlock()
 		if ok {
 			if p.version != want || hash != "" && p.hash != hash {
@@ -293,16 +295,22 @@ func (h *hub) replacement(ctx context.Context, name string, old *peer, want, has
 	}
 }
 
-func (h *hub) upgrade(ctx context.Context, d device, dir string, ask promptFunc, progress func() error) error {
+func (h *hub) upgrade(ctx context.Context, d device, req adminRequest, ask promptFunc) error {
 	if !d.active() {
 		return errors.New("device not registered")
 	}
-	if d.Route == directRoute {
-		return h.upgradeSSH(ctx, d, dir, ask, progress)
-	}
-	pkg, err := h.artifact(dir, d.Arch)
+	// Both transports deploy these exact verified bytes. A concurrent
+	// replacement of the release directory cannot change the payload.
+	pkg, err := h.artifact(req.BinDir, d.Arch)
 	if err != nil {
 		return err
+	}
+	if req.WorkerBuild != "" && (req.WorkerBuild != pkg.hash || pkg.version != version) {
+		return errors.New("Worker release changed; review before upgrading")
+	}
+	progress := req.progress
+	if d.Route == directRoute {
+		return h.deploySSHUpgrade(ctx, d, pkg, ask, progress, req.ID != "")
 	}
 	r := h.r
 	r.mu.RLock()
@@ -380,10 +388,18 @@ func (h *hub) upgrade(ctx context.Context, d device, dir string, ask promptFunc,
 }
 
 // A reconnect launches only the digest selected by the device registry.
-func (h *hub) upgradeSSH(ctx context.Context, d device, dir string, ask promptFunc, progress func() error) error {
+func (h *hub) deploySSHUpgrade(ctx context.Context, d device, pkg artifact, ask promptFunc, progress func() error, onlineOnly bool) error {
 	r := h.r
 	r.mu.RLock()
 	old, s := r.peers[d.Host], r.byHost[d.Host]
+	if old != nil && !old.ready {
+		r.mu.RUnlock()
+		return errors.New("wait for session to reconnect")
+	}
+	if onlineOnly && (s == nil || !r.onlineLocked(d.Host) || r.devices[d.Host].ID != d.ID) {
+		r.mu.RUnlock()
+		return errors.New("device changed or offline; review before upgrading")
+	}
 	var pw []byte
 	if s != nil {
 		pw = append(pw, s.password...)
@@ -407,10 +423,6 @@ func (h *hub) upgradeSSH(ctx context.Context, d device, dir string, ask promptFu
 		}
 		defer clear(pw)
 	}
-	pkg, err := h.artifact(dir, d.Arch)
-	if err != nil {
-		return err
-	}
 	if old != nil && (old.hash != pkg.hash || old.version != pkg.version) {
 		release, err := r.guardUpgrade(ctx, d.Host, old)
 		if err != nil {
@@ -420,19 +432,19 @@ func (h *hub) upgradeSSH(ctx context.Context, d device, dir string, ask promptFu
 	}
 	// A running Worker can outlive its executable. Check the file used for
 	// reconnects even when the current process needs no restart.
-	if err = h.deploy(ctx, &d, pw, &pkg, progress); err != nil {
+	if err := h.deploy(ctx, &d, pw, &pkg, progress); err != nil {
 		return err
 	}
 	if old != nil && old.hash == pkg.hash && old.version == pkg.version {
 		r.mu.RLock()
-		online := r.peers[d.Host] == old && r.onlineLocked(d.Host) && r.byHost[d.Host] == s && s != nil && s.live != nil
+		online := r.peers[d.Host] == old && r.onlineLocked(d.Host) && r.devices[d.Host].ID == d.ID && r.devices[d.Host].active()
 		r.mu.RUnlock()
 		if !online {
 			return errors.New("SSH session changed or disconnected during upgrade")
 		}
 		return nil
 	}
-	_, err = h.startSSH(ctx, d, pw, s, old, false)
+	_, err := h.startSSH(ctx, d, pw, s, old, false)
 	if errors.Is(err, errDirectorySync) {
 		return fmt.Errorf("new SSH build selected, persistence uncertain: %w", err)
 	}
@@ -457,7 +469,29 @@ type retainedIDs struct {
 // Prevent new retained starts while the registered peer is checked and
 // replaced. A replacement of that peer itself invalidates the upgrade.
 func (r *registry) guardUpgrade(ctx context.Context, name string, p *peer) (func(), error) {
-	l := r.get(name)
+	var releases []func()
+	release := func() {
+		for _, f := range releases {
+			f()
+		}
+	}
+	links, unavailable := r.currentLinks(name)
+	blocked := []error{unavailable}
+	for _, l := range links {
+		f, err := r.guardLink(ctx, name, p, l)
+		if err != nil {
+			blocked = append(blocked, err)
+			continue
+		}
+		releases = append(releases, f)
+	}
+	if err := errors.Join(blocked...); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+func (r *registry) guardLink(ctx context.Context, name string, p *peer, l *link) (func(), error) {
 	if l == nil || l.access != accessExec || l.recovery == nil {
 		return func() {}, nil
 	}
@@ -487,7 +521,7 @@ func (r *registry) guardUpgrade(ctx context.Context, name string, p *peer) (func
 
 func (r *registry) checkRetained(ctx context.Context, name string, l *link, check retainedCheck) error {
 	out, err := invoke[retainedIDs](ctx, l.session, "retained_jobs", check)
-	if err != nil || r.get(name) != l || out.IDs == nil {
+	if err != nil || !r.liveLink(name, l) || out.IDs == nil {
 		return errors.New("could not confirm retained jobs before upgrade")
 	}
 	for _, id := range out.IDs {
@@ -496,7 +530,7 @@ func (r *registry) checkRetained(ctx context.Context, name string, l *link, chec
 		}
 	}
 	if len(out.IDs) > 0 {
-		return fmt.Errorf("close active terminals or wait for retained tasks before upgrade: %v", out.IDs)
+		return fmt.Errorf("close active terminals or wait for running tasks before upgrade: %v", out.IDs)
 	}
 	return nil
 }

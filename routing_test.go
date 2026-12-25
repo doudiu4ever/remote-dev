@@ -395,3 +395,24 @@ func TestExplicitZeroLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayExperimentalCapabilities(t *testing.T) {
+	ctx := t.Context()
+	a, b := mcp.NewInMemoryTransports()
+	go newRegistry("").gateway().Run(ctx, a)
+	c, err := dialMCP(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	features := c.InitializeResult().Capabilities.Experimental
+	for name, feature := range features {
+		if _, ok := feature.(map[string]any); !ok {
+			t.Fatalf("MCP capability %q must be an object, got %T", name, feature)
+		}
+	}
+	digest, ok := features["remote-dev/sha256"].(map[string]any)
+	if !ok || digest["value"] != runningDigest() {
+		t.Fatal("wrong gateway build", digest)
+	}
+}

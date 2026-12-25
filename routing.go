@@ -10,6 +10,7 @@ import (
 	"log"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,7 +23,7 @@ import (
 
 const maxFrame = 64 << 10
 
-var version = "0.8.0"
+var version = "0.9.0"
 
 const toolTimeout = 8 * time.Second
 
@@ -91,6 +92,7 @@ type challenge struct {
 }
 
 type reply struct {
+	Scoped   bool   `json:"scoped,omitempty"`
 	Nonce    string `json:"nonce"`
 	Instance string `json:"instance"`
 	OS       string `json:"os"`
@@ -126,13 +128,13 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 			if expiry != nil {
 				expiry.Reset(sshIdle)
 			}
-			return nil, reply{in.Nonce, id, runtime.GOOS, runtime.GOARCH, version, runningDigest(), remote != nil && remote.trial}, nil
+			return nil, reply{true, in.Nonce, id, runtime.GOOS, runtime.GOARCH, version, runningDigest(), remote != nil && remote.trial}, nil
 		})
 	w := newProjects(ctx, remote)
 	defer func() {
 		// Let disconnected calls release their old roots in the background.
 		// Management and update handlers have already returned from Run.
-		if w.draining.Load() && remote != nil && remote.cleanup != nil {
+		if w.isDraining() && remote != nil && remote.cleanup != nil {
 			remote.cleanup.Go(w.close)
 		} else {
 			w.close()
@@ -140,9 +142,10 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 	}()
 	defer cancel() // stop command groups before trying to acquire the workspace lock
 	mcp.AddTool(s, &mcp.Tool{Name: "configure", Description: "Replace the authorized projects."}, w.configure)
+	mcp.AddTool(s, tool("check_projects", "Check the pinned project directories for one grant."), w.checkProjects)
 	workerTool(s, w, "read_file", new(workspace.Reader).ReadFile)
-	workerTool(s, w, "list_dir", w.pages.ListDir)
-	workerTool(s, w, "search_code", w.pages.Search)
+	pageTool(s, w, "list_dir", (*workspace.PageStore).ListDir)
+	pageTool(s, w, "search_code", (*workspace.PageStore).Search)
 	workerTool(s, w, "project_instructions", workspace.Instructions)
 	registerGitWorker(s, w)
 	registerWorkerDevelopment(s, w)
@@ -160,6 +163,7 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 		func(ctx context.Context, _ *mcp.CallToolRequest, in retainedCheck) (*mcp.CallToolResult, retainedIDs, error) {
 			ctx, cancel := context.WithTimeout(ctx, toolTimeout*3/4)
 			defer cancel()
+			w := w.forGrant(in.Grant)
 			if in.Snapshot {
 				if !w.mu.TryRLock() {
 					return nil, retainedIDs{}, workspace.ErrBusy
@@ -176,11 +180,14 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 			}
 			if in.Snapshot {
 				ids, err := w.dev.keep.running(ctx, false)
-				return nil, retainedIDs{IDs: append([]string{}, ids...)}, err
+				return nil, retainedIDs{IDs: append(append([]string{}, w.dev.tasks.Running()...), ids...)}, err
 			}
 			// A timed-out MCP call may still arrive after this check. Fence
 			// its generation while holding the same lock used by develop.
 			w.dev.minStart.Store(max(w.dev.minStart.Load(), in.Generation))
+			if ids := w.dev.tasks.Running(); len(ids) > 0 {
+				return nil, retainedIDs{IDs: ids}, nil
+			}
 			if !w.dev.keep.active() {
 				return nil, retainedIDs{IDs: []string{}}, nil
 			}
@@ -210,12 +217,14 @@ func worker(ctx context.Context, t mcp.Transport, remote *workerRuntime) error {
 }
 
 type configuration struct {
-	Recovery *recovery       `json:"recovery,omitempty"`
-	Revoke   bool            `json:"revoke,omitempty"`
-	Access   string          `json:"access,omitempty"`
-	Force    bool            `json:"force,omitempty"`
-	Grant    string          `json:"grant"`
-	Roots    workspace.Specs `json:"roots,omitempty"`
+	AccessOnly bool            `json:"access_only,omitempty"`
+	Scope      string          `json:"-"`
+	Recovery   *recovery       `json:"recovery,omitempty"`
+	Revoke     bool            `json:"revoke,omitempty"`
+	Access     string          `json:"access,omitempty"`
+	Force      bool            `json:"force,omitempty"`
+	Grant      string          `json:"grant"`
+	Roots      workspace.Specs `json:"roots,omitempty"`
 }
 
 type configured struct {
@@ -229,15 +238,54 @@ type configured struct {
 	Retryable       bool     `json:"retryable,omitempty"`
 }
 
+const projectValidations = 4
+
 type projectSlots struct {
-	regular, cancellation chan struct{}
+	regular, cancellation, validation, uploads chan struct{}
+	pages                                      *workspace.PageStore
 }
 
 func newProjectSlots() projectSlots {
-	return projectSlots{make(chan struct{}, 4), make(chan struct{}, 1)}
+	return projectSlots{
+		regular: make(chan struct{}, 4), cancellation: make(chan struct{}, 1), validation: make(chan struct{}, projectValidations),
+		uploads: make(chan struct{}, 4), pages: workspace.NewPageStore(),
+	}
+}
+
+type projectCheck struct {
+	Grant string          `json:"grant"`
+	Roots workspace.Specs `json:"roots"`
+}
+
+func (w *projects) checkProjects(ctx context.Context, _ *mcp.CallToolRequest, in projectCheck) (*mcp.CallToolResult, ack, error) {
+	w = w.forGrant(in.Grant)
+	if !w.mu.TryRLock() {
+		return nil, ack{}, workspace.ErrBusy
+	}
+	defer w.mu.RUnlock()
+	if in.Grant == "" || w.grant != in.Grant || len(w.roots) != len(in.Roots) {
+		return nil, ack{}, workspace.ErrAccess
+	}
+	ctx, cancel := context.WithTimeout(ctx, toolTimeout*3/4)
+	defer cancel()
+	dirs, identity, _ := w.validateRoots(ctx, in.Roots, true)
+	if dirs == nil {
+		return nil, ack{}, workspace.ErrAccess
+	}
+	dirs.Close()
+	return nil, ack{OK: w.identity == identity}, nil
 }
 
 type projects struct {
+	identity        string
+	scope           string
+	checks          *sync.Map
+	scopeMu         sync.Mutex // serialize scope admission and retirement with teardown
+	closing         bool
+	retired         sync.WaitGroup // SSH has no process-wide reverse cleanup group
+	cleanup         *sync.WaitGroup
+	scopes          sync.Map // session ID -> *projects. Each child has independent roots, pages, tasks and receipts.
+	serial          chan struct{}
 	slots           projectSlots
 	reverse         bool
 	draining        atomic.Bool
@@ -253,9 +301,13 @@ type projects struct {
 }
 
 func newProjects(ctx context.Context, remote *workerRuntime) *projects {
-	w := &projects{lifetime: ctx, pages: workspace.NewPageStore()}
+	w := &projects{checks: new(sync.Map), lifetime: ctx, serial: make(chan struct{}, 1)}
 	if remote != nil {
 		w.reverse = true
+		w.cleanup = remote.cleanup
+		if remote.checks != nil {
+			w.checks = remote.checks
+		}
 		w.slots = remote.slots
 		w.needsSupervisor = remote.needsSupervisor
 		w.validating = remote.validating
@@ -263,13 +315,42 @@ func newProjects(ctx context.Context, remote *workerRuntime) *projects {
 	if w.slots.regular == nil {
 		w.slots = newProjectSlots()
 	}
+	w.pages = w.slots.pages.Scope()
 	if w.validating == nil {
 		w.validating = new(atomic.Bool)
 	}
 	return w
 }
 
+// A scope selects a container. projectCall still checks the entire random grant,
+// including its per-publication suffix, under that container's read lock.
+func (w *projects) forGrant(grant string) *projects {
+	if id, _, ok := strings.Cut(grant, "."); ok {
+		if existing, found := w.scopes.Load(id); found {
+			return existing.(*projects)
+		}
+	}
+	return w
+}
+
+func (w *projects) isDraining() bool {
+	draining := w.draining.Load()
+	w.scopes.Range(func(_, v any) bool { draining = draining || v.(*projects).draining.Load(); return !draining })
+	return draining
+}
+
 func (w *projects) close() {
+	// A stuck read must not hold other scopes' cursors and uploads.
+	// The enclosing connection cleanup still owns every child until done.
+	var children sync.WaitGroup
+	defer w.retired.Wait()
+	defer children.Wait()
+	// SSH can leave Run while a configuration RPC is still executing.
+	// Every child must be in this snapshot or already tracked for cleanup.
+	w.scopeMu.Lock()
+	w.closing = true
+	w.scopes.Range(func(_, v any) bool { children.Go(v.(*projects).close); return true })
+	w.scopeMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
@@ -325,7 +406,19 @@ func (w *projects) validateRoots(ctx context.Context, specs workspace.Specs, ide
 	if len(specs) == 0 {
 		return workspace.Directories{}, digest(nil), false
 	}
-	if !w.validating.CompareAndSwap(false, true) {
+	// Suppress duplicate lookups across redials for the same scope.
+	// A blocked mount in another scope must not block this one.
+	if w.scope != "" {
+		if _, busy := w.checks.LoadOrStore(w.scope, true); busy {
+			return nil, "", true
+		}
+		select {
+		case w.slots.validation <- struct{}{}:
+		default:
+			w.checks.Delete(w.scope)
+			return nil, "", true
+		}
+	} else if !w.validating.CompareAndSwap(false, true) {
 		return nil, "", true
 	}
 	type result struct {
@@ -345,7 +438,12 @@ func (w *projects) validateRoots(ctx context.Context, specs workspace.Specs, ide
 				err = workspace.ErrBusy
 			}
 		}
-		w.validating.Store(false)
+		if w.scope != "" {
+			<-w.slots.validation
+			w.checks.Delete(w.scope)
+		} else {
+			w.validating.Store(false)
+		}
 		select {
 		case ready <- result{roots, id, err}:
 		case <-ctx.Done():
@@ -370,6 +468,62 @@ func (w *projects) configure(ctx context.Context, _ *mcp.CallToolRequest, in con
 	}
 	if in.Grant == "" || (in.Access != accessRead && in.Access != accessWrite && in.Access != accessExec) {
 		return nil, configured{Rejected: true, Roots: []string{}}, nil
+	}
+	if scope, suffix, ok := strings.Cut(in.Grant, "."); ok {
+		if scope == "" || !tokenPattern.MatchString(suffix) {
+			return nil, configured{Rejected: true, Roots: []string{}}, nil
+		}
+		w.scopeMu.Lock()
+		if w.closing {
+			w.scopeMu.Unlock()
+			return nil, configured{Rejected: true, Roots: []string{}}, nil
+		}
+		v, exists := w.scopes.Load(scope)
+		if !exists {
+			if in.Revoke {
+				w.scopeMu.Unlock()
+				return nil, configured{Grant: in.Grant, Access: accessRead, Roots: []string{}}, nil
+			}
+			child := &projects{scope: scope, checks: w.checks, lifetime: w.lifetime, reverse: w.reverse, needsSupervisor: w.needsSupervisor, slots: w.slots, validating: w.validating, pages: w.pages.Scope(), serial: w.serial}
+			w.scopes.Store(scope, child)
+			v = child
+		}
+		child := v.(*projects)
+		var result configured
+		if in.Revoke && in.Force && in.Access == accessRead && len(in.Roots) == 0 {
+			// Retire the route first. A running syscall can outlive revocation.
+			// Wait only for a bounded cleanup acknowledgment on this RPC.
+			w.scopes.CompareAndDelete(scope, child)
+			done := make(chan configured, 1)
+			finish := func() {
+				outcome := child.revoke(in.Grant)
+				child.close()
+				done <- outcome
+			}
+			if w.cleanup != nil {
+				w.cleanup.Go(finish)
+			} else {
+				w.retired.Go(finish)
+			}
+			w.scopeMu.Unlock()
+			select {
+			case outcome := <-done:
+				return nil, outcome, nil
+			case <-time.After(toolTimeout / 2):
+				return nil, configured{Grant: in.Grant, Roots: []string{}, Access: accessRead, StopFailed: true}, nil
+			}
+		}
+		w.scopeMu.Unlock()
+		if !in.Revoke && !(in.Access == accessExec && w.needsSupervisor) {
+			result = child.replace(ctx, in)
+		} else {
+			result = configured{Rejected: true, NeedsSupervisor: w.needsSupervisor, Roots: []string{}}
+		}
+		if !exists && result.Rejected {
+			child.close()
+			w.scopes.CompareAndDelete(scope, child)
+		}
+		return nil, result, nil
 	}
 	if in.Revoke {
 		if !in.Force || in.Access != accessRead || len(in.Roots) != 0 {
@@ -424,7 +578,7 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 			return rejection
 		}
 	}
-	roots, identity, retryable := w.validateRoots(ctx, in.Roots, in.Recovery != nil)
+	roots, identity, retryable := w.validateRoots(ctx, in.Roots, true)
 	if roots == nil {
 		rejection.Retryable = retryable
 		return rejection
@@ -454,6 +608,9 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 		rejection.Retryable = true
 		return rejection
 	}
+	if in.AccessOnly && (w.grant == "" || identity != w.identity) {
+		return rejection
+	}
 	// A lost first bind reply leaves an idle keeper without a local
 	// owner. Recover that same binding before checking and stopping the
 	// old grant. Never start a keeper just to replace a project.
@@ -472,6 +629,10 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 		}
 	}
 	next := newDevelopment(w.lifetime, in.Access)
+	next.uploadSlots = w.slots.uploads
+	if w.serial != nil {
+		next.sharedEdits = w.serial
+	}
 	if in.Recovery != nil {
 		if in.Access != accessExec || !in.Recovery.valid() {
 			next.cancel()
@@ -496,6 +657,7 @@ func (w *projects) replace(ctx context.Context, in configuration) configured {
 	w.pages.Reset()
 	w.roots.Close()
 	w.roots, w.grant, roots = roots, in.Grant, nil
+	w.identity = identity
 	w.dev = next
 	return configured{Grant: in.Grant, Roots: workspace.SortedNames(w.roots), Access: in.Access}
 }
@@ -515,11 +677,23 @@ func invoke[T any](ctx context.Context, c *mcp.ClientSession, tool string, param
 type toolRejection struct{ error }
 
 // Apply the transport budget after adding any fixed routing fields.
-func callWithinFrame(ctx context.Context, c *mcp.ClientSession, tool string, params any) (*mcp.CallToolResult, error) {
+func requestWithinFrame(tool string, params any) (*mcp.CallToolParams, error) {
 	if workspace.EncodedSize(params) > maxFrame-1024 {
 		return nil, workspace.ErrTooLarge
 	}
-	return c.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: params})
+	request := &mcp.CallToolParams{Name: tool, Arguments: params}
+	if _, lookup := params.(cliRoot); lookup {
+		request.Meta = mcp.Meta{resolveOnly: true}
+	}
+	return request, nil
+}
+
+func callWithinFrame(ctx context.Context, c *mcp.ClientSession, tool string, params any) (*mcp.CallToolResult, error) {
+	request, err := requestWithinFrame(tool, params)
+	if err != nil {
+		return nil, err
+	}
+	return c.CallTool(ctx, request)
 }
 
 func invokeWithin[T any](ctx context.Context, c *mcp.ClientSession, tool string, params any, wait time.Duration) (T, error) {
@@ -530,6 +704,11 @@ func invokeWithin[T any](ctx context.Context, c *mcp.ClientSession, tool string,
 	if err != nil {
 		return out, err
 	}
+	return decodeToolResult[T](tool, res)
+}
+
+func decodeToolResult[T any](tool string, res *mcp.CallToolResult) (T, error) {
+	var out T
 	if res.IsError {
 		if tool != "echo_probe" && len(res.Content) == 1 {
 			if t, ok := res.Content[0].(*mcp.TextContent); ok {
@@ -606,6 +785,7 @@ func allHosts(ctx context.Context, c *mcp.ClientSession) (inventory, error) {
 }
 
 type link struct {
+	activity        *hubSession
 	recovery        *recovery
 	upgrading       atomic.Bool
 	starts          atomic.Int32
@@ -631,7 +811,12 @@ func (l *link) probe(ctx context.Context) error {
 }
 
 func (r *registry) gateway() *mcp.Server {
-	s := mcp.NewServer(impl("remote-dev-gateway"), nil)
+	s := mcp.NewServer(impl("remote-dev-gateway"), &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{
+			Logging:      &mcp.LoggingCapabilities{},
+			Experimental: map[string]any{"remote-dev/sha256": map[string]string{"value": runningDigest()}},
+		},
+	})
 	mcp.AddTool(s, tool("list_hosts", "List authenticated online development targets in name order. Repeat with next_cursor as cursor while present."),
 		func(_ context.Context, _ *mcp.CallToolRequest, page hostPage) (*mcp.CallToolResult, inventory, error) {
 			out := r.list()
@@ -652,6 +837,11 @@ func (r *registry) gateway() *mcp.Server {
 			if l == nil {
 				return nil, status{}, errors.New("unknown or offline host")
 			}
+			release, err := r.admitLink(ctx, in.Host, l, confirmedRequest)
+			if err != nil {
+				return nil, status{}, err
+			}
+			defer release()
 			if l.probe(ctx) != nil || r.get(in.Host) != l {
 				return nil, status{}, errors.New("target disconnected or response invalid, request was not replayed")
 			}

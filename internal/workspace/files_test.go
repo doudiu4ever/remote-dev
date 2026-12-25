@@ -568,3 +568,45 @@ func TestRelativePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestCursorCapacityAcrossScopes(t *testing.T) {
+	a := NewPageStore()
+	defer a.Close()
+	b := a.Scope()
+	defer b.Close()
+	newCursor := func(p *PageStore) (string, error) {
+		return p.page(t.Context(), PageOptions{Limit: 1}, "key", func(yield yieldItem) {
+			if yield("first", nil) {
+				yield("second", nil)
+			}
+		}, func(any) {})
+	}
+	var first string
+	for i := range 12 {
+		store := a
+		if i >= 6 {
+			store = b
+		}
+		token, err := newCursor(store)
+		if err != nil || token == "" {
+			t.Fatal(token, err)
+		}
+		if i == 0 {
+			first = token
+		}
+	}
+	if b.take(first, "key") != nil {
+		t.Fatal("cursor crossed scopes")
+	}
+	taken := a.take(first, "key")
+	if taken == nil {
+		t.Fatal("missing cursor")
+	}
+	if _, err := newCursor(b); !errors.Is(err, ErrBusy) {
+		t.Fatal("resuming cursor lost reservation", err)
+	}
+	a.finish(taken)
+	if _, err := newCursor(b); err != nil {
+		t.Fatal("reservation was not reused", err)
+	}
+}
