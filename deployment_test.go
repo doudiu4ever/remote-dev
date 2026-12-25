@@ -484,3 +484,89 @@ exec "$REAL_` + name + `" "$@"
 		t.Fatal(string(msg), err)
 	}
 }
+
+func TestBuildPreflight(t *testing.T) {
+	for _, bad := range []string{"amd64", "dangling", "VERSION", "checksums.sha256", "ARCHES"} {
+		t.Run(bad, func(t *testing.T) {
+			dir := t.TempDir()
+			files := writeDualRelease(t, dir)
+			args := []string{"-j2", "build", "OUT=" + dir, "GO=false"}
+			want := "invalid release output"
+			switch bad {
+			case "amd64", "dangling":
+				if err := os.Rename(filepath.Join(dir, "amd64"), filepath.Join(dir, "old")); err != nil {
+					t.Fatal(err)
+				}
+				if bad == "dangling" {
+					if err := os.Rename(filepath.Join(dir, "arm64"), filepath.Join(dir, "other")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink("arm64", filepath.Join(dir, "amd64")); err != nil {
+					t.Fatal(err)
+				}
+				want = "architecture directories"
+			case "ARCHES":
+				args = append(args, "ARCHES=amd64")
+				want = "ARCHES"
+			default:
+				if err := os.Link(filepath.Join(dir, bad), filepath.Join(dir, "previous")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.CommandContext(t.Context(), "make", args...)
+			if msg, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(msg), want) {
+				t.Fatalf("expected preflight failure: %v, %s", err, msg)
+			}
+			for _, name := range []string{"VERSION", "checksums.sha256"} {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != files[name] {
+					t.Fatalf("changed %s", name)
+				}
+			}
+		})
+	}
+}
+
+func TestPackageRejectsUnexpectedInputs(t *testing.T) {
+	for _, bad := range []string{"extra checksum", "same directory"} {
+		t.Run(bad, func(t *testing.T) {
+			dir := t.TempDir()
+			files := writeDualRelease(t, dir)
+			want := "checksums.sha256"
+			if bad == "extra checksum" {
+				// The source validates, but this file would not be in the archive.
+				if err := os.WriteFile(filepath.Join(dir, "notes"), []byte("notes"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				manifest := files["checksums.sha256"] + digest([]byte("notes")) + "  notes\n"
+				if err := os.WriteFile(filepath.Join(dir, "checksums.sha256"), []byte(manifest), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Rename(filepath.Join(dir, "arm64"), filepath.Join(dir, "old")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("amd64", filepath.Join(dir, "arm64")); err != nil {
+					t.Fatal(err)
+				}
+				want = "architecture directories"
+			}
+			dest := filepath.Join(dir, "installer")
+			assets := []string{".bin", ".bin.sha256", ".tar.gz", ".tar.gz.sha256"}
+			for _, suffix := range assets {
+				if err := os.WriteFile(dest+suffix, []byte("previous"+suffix), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", "scripts/package.sh", dir, dest+".bin")
+			if msg, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(msg), want) {
+				t.Fatalf("unexpected package result: %v, %s", err, msg)
+			}
+			for _, suffix := range assets {
+				if got, err := os.ReadFile(dest + suffix); err != nil || string(got) != "previous"+suffix {
+					t.Errorf("changed %s", suffix)
+				}
+			}
+		})
+	}
+}

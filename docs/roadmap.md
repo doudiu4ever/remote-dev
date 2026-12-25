@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 0.3 | 双向建联、多机、心跳和会话 | [已完成](nat-heartbeat.md) |
 | 0.4 | 目录授权、分页浏览、分段读取和搜索 | [已完成](readonly-workspace.md) |
-| 0.5 | 登记、部署、配对、换证、自动重连和升级 | [已完成](device-management.md)，14 条暂缓维持原状 |
+| 0.5 | 登记、部署、配对、换证、自动重连和升级 | [已完成](device-management.md)，[14 条暂缓复核](device-review.md)，9 条已修改，5 条沿用原策略 |
 | 0.6 | 文件编辑、独立命令、异步任务和真实开发验证 | [已完成](remote-development.md)，2 条暂缓待确认 |
 | 0.7 | 持续 Shell、多终端、PTY、交互输入和断网后任务恢复 | [已完成](terminals.md) |
 | 0.8 | Git 检查点、show_changes、项目规范与 Skill、Agent 适配 | [已完成](checkpoints.md) |

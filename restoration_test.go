@@ -1519,3 +1519,91 @@ func TestRemoveDuringKeeperDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestSSHReconnectBuildMismatch(t *testing.T) {
+	if dir := os.Getenv("RD_TEST_SSH_RECONNECT"); dir != "" {
+		if _, err := os.Stat(filepath.Join(dir, "changed")); err == nil {
+			version = "different"
+		}
+		_ = worker(t.Context(), &mcp.StdioTransport{}, nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	dir := t.TempDir()
+	h := &hub{ctx: ctx, r: newRegistry(dir)}
+	defer func() { cancel(); h.r.shutdown(); h.wg.Wait() }()
+	d, err := newSSH("edge", sshSettings{Alias: "example"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Arch, d.Build, d.Version = runtime.GOARCH, runningDigest(), version
+	h.r.devices[d.Host] = d
+
+	// The ssh stand-in returns the same host key, but the program behind
+	// the registered name can change between the two connections.
+	original := t.TempDir()
+	if _, err := fixture(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "known_hosts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(original, "known_hosts"), h.hostKeys(d)); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RD_TEST_EXECUTABLE", exe)
+	t.Setenv("RD_TEST_SSH_RECONNECT", dir)
+	t.Setenv("RD_TEST_HOST_KEY", h.hostKeys(d))
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	script := `#!/bin/sh
+for arg do
+    if [ "$arg" = StrictHostKeyChecking=accept-new ]; then
+        cp "$RD_TEST_HOST_KEY" "$RD_TEST_SSH_RECONNECT"/known_hosts/.candidate-*
+        exit
+    fi
+done
+exec "$RD_TEST_EXECUTABLE" -test.run '^TestSSHReconnectBuildMismatch$'
+`
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := h.reserve(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := h.startSSH(ctx, d, nil, s, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := h.join(ctx, d, openOptions{Host: d.Host, Conversation: digest([]byte("other"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := h.r.peer(d.Host)
+	if err := os.WriteFile(filepath.Join(dir, "changed"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// An upgrade probe must not take the old connection down.
+	if _, err := h.startSSH(ctx, d, nil, s, p, false); !errors.Is(err, errSSHBuild) || h.r.peer(d.Host) != p || h.r.get(d.Host) == nil {
+		t.Fatal("failed candidate disturbed original peer", err)
+	}
+	p.cancel()
+	select {
+	case <-ctx.Done():
+		t.Fatal("still retrying after build mismatch")
+	case <-s.ctx.Done():
+	}
+	for _, id := range []string{first.ID, second.ID} {
+		info, err := h.r.show(id)
+		if err != nil || info.Ended == nil || info.State != "build_mismatch" {
+			t.Fatal(info, err)
+		}
+	}
+	if h.r.snapshot(d.Host).ID != d.ID || h.r.peer(d.Host) != nil || len(h.r.sessions(false)) != 0 {
+		t.Fatal("expected registered, disconnected device without sessions")
+	}
+}

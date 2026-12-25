@@ -1,5 +1,8 @@
 GO ?= go
 ARCHES := amd64 arm64
+ifneq ($(value ARCHES),amd64 arm64)
+$(error ARCHES is fixed for releases; use make amd64 or make arm64 for a single target)
+endif
 # The environment preserves leading whitespace that Make removes from VERSION=.
 ifneq ($(origin REMOTE_DEV_VERSION),undefined)
 VERSION := $(value REMOTE_DEV_VERSION)
@@ -26,9 +29,9 @@ check-version:
 # Both parallel compilers must wait for the entire release preflight.
 # Standalone architecture targets write only the selected executables.
 ifneq ($(filter build package,$(or $(MAKECMDGOALS),build)),)
-release_files := $(addsuffix /remote-dev,$(ARCHES)) VERSION checksums.sha256
+override release_files := $(addsuffix /remote-dev,$(ARCHES)) VERSION checksums.sha256
 else
-release_files := $(addsuffix /remote-dev,$(filter $(ARCHES),$(MAKECMDGOALS)))
+override release_files := $(addsuffix /remote-dev,$(filter $(ARCHES),$(MAKECMDGOALS)))
 endif
 
 # Create missing path components before testing files behind a possible "..".
@@ -37,11 +40,25 @@ check-outputs:
 	@if [ ! -d "$$OUT" ]; then \
 		sh scripts/check-version.sh >/dev/null && mkdir -p -- "$$OUT"; \
 	fi
+	@# A dangling alias can start resolving once the other compiler creates its directory.
+	@for arch in $(ARCHES); do \
+		if [ -L "$$OUT/$$arch" ] && [ ! -d "$$OUT/$$arch" ]; then \
+			echo "invalid architecture directories: $$OUT/$$arch" >&2; exit 1; \
+		fi; \
+	done
+	@if [ "$$OUT/amd64" -ef "$$OUT/arm64" ]; then \
+		echo "architecture directories must be distinct" >&2; exit 1; \
+	fi
 	@for file in $(release_files); do \
 		path="$$OUT/$$file"; \
 		if [ -L "$$path" ] || { [ -e "$$path" ] && [ ! -f "$$path" ]; }; then \
 			echo "invalid release output $$path" >&2; exit 1; \
 		fi; \
+		case "$$file" in VERSION|checksums.sha256) \
+			if [ -f "$$path" ] && [ "$$(stat -c %h -- "$$path")" != 1 ]; then \
+				echo "invalid release output $$path: expected unshared metadata" >&2; exit 1; \
+			fi;; \
+		esac; \
 	done
 
 $(ARCHES): check-outputs

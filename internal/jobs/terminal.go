@@ -699,7 +699,7 @@ func (t *terminal) wait(lifetime context.Context) {
 		defer close(drained)
 		t.collect(true)
 	}()
-	e := waitLeader(t.cmd.Process.Pid)
+	e := WaitLeader(t.cmd.Process.Pid)
 	if e == nil {
 		// A member can fork and disappear (or turn into a zombie)
 		// between ReadDir and stat. Require an independent clean scan.
@@ -714,7 +714,7 @@ func (t *terminal) wait(lifetime context.Context) {
 			delay = min(500*time.Millisecond, delay*2)
 		}
 	}
-	t.stopped, _ = finishWait(t.cmd, e)
+	t.stopped, _ = FinishWait(t.cmd, e)
 	select {
 	case <-drained:
 	case <-time.After(time.Second):

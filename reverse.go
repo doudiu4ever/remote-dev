@@ -41,13 +41,24 @@ type build struct {
 	Version string `json:"version"`
 }
 
-var runningDigest = sync.OnceValue(func() string {
-	data, err := os.ReadFile("/proc/self/exe")
-	if err != nil {
-		return ""
+var runningDigest = executableDigest("/proc/self/exe")
+
+// A transient read failure must not disable every later handshake in
+// this process. Only a successful read identifies the running executable.
+func executableDigest(path string) func() string {
+	var mu sync.Mutex
+	var hash string
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if hash == "" {
+			if data, err := os.ReadFile(path); err == nil {
+				hash = digest(data)
+			}
+		}
+		return hash
 	}
-	return digest(data)
-})
+}
 
 type renewal struct {
 	Cert string `json:"cert"`

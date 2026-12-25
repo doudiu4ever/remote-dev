@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sys/unix"
 
 	"remote-dev/internal/workspace"
 )
@@ -90,7 +91,7 @@ func TestInvitationLifecycle(t *testing.T) {
 			c := credentials{Host: tc, Address: inv.Address, Root: inv.Root, Key: key}
 			call := func(c credentials, want string) pairReply {
 				t.Helper()
-				ans, err := pairOnce(ctx, c, inv.Secret, rand.Text())
+				ans, _, err := pairOnce(ctx, c, inv.Secret, rand.Text())
 				if err != nil || ans.State != want {
 					t.Fatal(ans.State, want, err)
 				}
@@ -639,22 +640,22 @@ func TestRecoverLostEnrollmentReply(t *testing.T) {
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	c := credentials{Host: inv.Host, Root: inv.Root, Key: key, Address: inv.Address}
 	attempt := rand.Text()
-	first, err := pairOnce(ctx, c, inv.Secret, attempt)
+	first, _, err := pairOnce(ctx, c, inv.Secret, attempt)
 	if err != nil || first.State != "registered" {
 		t.Fatal("initial registration", err)
 	}
-	again, err := pairOnce(ctx, c, inv.Secret, attempt)
+	again, _, err := pairOnce(ctx, c, inv.Secret, attempt)
 	if err != nil || again.State != "registered" || digest(again.Cert) != digest(first.Cert) {
 		t.Fatal("could not recover same certificate", err)
 	}
-	if reply, err := pairOnce(ctx, c, inv.Secret, rand.Text()); err != nil || reply.State != "denied" {
+	if reply, _, err := pairOnce(ctx, c, inv.Secret, rand.Text()); err != nil || reply.State != "denied" {
 		t.Fatal("new registration accepted")
 	}
 	c.Cert = again.Cert
 	w := &workerRuntime{dir: t.TempDir(), cred: c}
 	go w.dial(ctx)
 	waitPeer(t, h, inv.Host)
-	if reply, err := pairOnce(ctx, c, inv.Secret, attempt); err != nil || reply.State != "denied" {
+	if reply, _, err := pairOnce(ctx, c, inv.Secret, attempt); err != nil || reply.State != "denied" {
 		t.Fatal("recovery still allowed after authentication")
 	}
 }
@@ -1542,5 +1543,286 @@ func TestShortCertificateBackoffAndRotationReadiness(t *testing.T) {
 	defer h.r.detach(p)
 	if h.rotate(p) == nil || h.r.snapshot("one").NextPin != "" {
 		t.Fatal("rotated during setup")
+	}
+}
+
+func TestApprovalCertificateClockRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "hub")
+		if err := initHub(dir, defaultLife); err != nil {
+			t.Fatal(err)
+		}
+		var ca authority
+		if err := loadJSON(filepath.Join(dir, "authority.json"), &ca); err != nil {
+			t.Fatal(err)
+		}
+		server, err := ca.server()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := (credentials{Root: ca.Root}).config(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := futureCertificate(t, ca, server.Certificates[0].Certificate[0], time.Now().Add(time.Second))
+		leaf, err := x509.ParseCertificate(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify := func() *tls.CertificateVerificationError {
+			_, err := leaf.Verify(x509.VerifyOptions{Roots: cfg.RootCAs, DNSName: cfg.ServerName})
+			return &tls.CertificateVerificationError{UnverifiedCertificates: []*x509.Certificate{leaf}, Err: err}
+		}
+		time.Sleep(time.Until(leaf.NotBefore) - time.Nanosecond)
+		failure := verify()
+		if !notYetValid(failure) || !pendingHubCertificate(cfg, failure) {
+			t.Fatal("expected an early but otherwise valid Hub certificate", failure)
+		}
+		// The clock reaches NotBefore between TLS verification and error handling.
+		time.Sleep(time.Nanosecond)
+		if !pendingHubCertificate(cfg, failure) {
+			t.Fatal("lost the approval when the clock caught up")
+		}
+		time.Sleep(time.Until(leaf.NotAfter) + time.Nanosecond)
+		if pendingHubCertificate(cfg, verify()) {
+			t.Fatal("retried an expired Hub certificate")
+		}
+	})
+}
+
+// After a forward clock correction the deadline can be in the past while
+// the timer scheduled before the correction has not yet fired.
+type delayedTimerContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c delayedTimerContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestApprovalPollHubCertificate(t *testing.T) {
+	for _, scenario := range []string{"pending", "wrong identity", "future wrong identity", "future untrusted", "before handshake", "lost reply", "expired invitation"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, _, h := newSessionTest(t)
+			listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			listener.SetDeadline(time.Now().Add(8 * time.Second))
+			ttl := 8 * time.Second
+			if scenario == "expired invitation" {
+				ttl = 2 * time.Second
+			}
+			inv, err := h.invite("approval", listener.Addr().String(), true, ttl, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "expired invitation" {
+				// WithDeadline inherits this earlier deadline and its delayed timer.
+				ctx = delayedTimerContext{ctx, time.UnixMilli(inv.Deadline).Add(-time.Nanosecond)}
+			}
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- enroll(ctx, dir, inv) }()
+			// Each poll sees a fresh Hub server certificate, as after restart.
+			poll := func(fault bool) pairing {
+				t.Helper()
+				ca := h.ca
+				if fault && scenario == "future untrusted" {
+					_, _, other := newSessionTest(t)
+					ca = other.ca
+				}
+				cfg, err := ca.server()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.GetConfigForClient = nil
+				cfg.NextProtos = []string{enrollment}
+				cfg.ClientAuth = tls.NoClientCert
+				if fault {
+					cert := &cfg.Certificates[0]
+					if scenario == "wrong identity" || scenario == "future wrong identity" {
+						// A certificate for a device must never identify the Hub.
+						pub := cert.PrivateKey.(ed25519.PrivateKey).Public().(ed25519.PublicKey)
+						cert.Certificate[0], _, err = ca.issue("other", pub)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					if scenario != "wrong identity" {
+						cert.Certificate[0] = futureCertificate(t, ca, cert.Certificate[0], time.Now().Add(time.Hour))
+					}
+				}
+				raw, err := listener.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn := tls.Server(raw, cfg)
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(3 * time.Second))
+				var req pairing
+				err = json.NewDecoder(conn).Decode(&req)
+				if fault {
+					if err == nil || !strings.Contains(err.Error(), "bad certificate") {
+						t.Fatal("expected TLS certificate rejection", err)
+					}
+					return req
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				reply, err := h.pair(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "lost reply" && reply.State == "pending" {
+					return req
+				}
+				if err := json.NewEncoder(conn).Encode(reply); err != nil {
+					t.Fatal(err)
+				}
+				return req
+			}
+			var first pairing
+			if scenario == "before handshake" {
+				conn, err := listener.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Drop the first ClientHello before any authenticated response.
+				conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, err = io.ReadFull(conn, make([]byte, 1))
+				conn.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				first = poll(false)
+			}
+			poll(true)
+			file := filepath.Join(dir, "device.json")
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Fatal("premature identity", err)
+			}
+			if scenario == "expired invitation" {
+				listener.Close()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) || time.Now().UnixMilli() < inv.Deadline {
+						t.Fatal("expected expiration at the original deadline", err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("continued polling after invitation expiry")
+				}
+				return
+			}
+			if scenario != "pending" && scenario != "lost reply" {
+				var badName x509.HostnameError
+				select {
+				case err := <-done:
+					if scenario == "wrong identity" && !errors.As(err, &badName) || scenario != "wrong identity" && !notYetValid(err) {
+						t.Fatal("expected certificate rejection", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("unexpected certificate retry")
+				}
+				return
+			}
+			if err := h.modify("approval", "approve", nil); err != nil {
+				t.Fatal(err)
+			}
+			second := poll(false)
+			if !first.Public.Equal(second.Public) || first.Attempt != second.Attempt {
+				t.Fatal("lost pending enrollment")
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var c credentials
+			if err := loadJSON(file, &c); err != nil || digest(c.Cert) != h.r.snapshot("approval").Pin {
+				t.Fatal("missing approved identity", err)
+			}
+		})
+	}
+}
+
+func TestUpgradeVersionProbeLimits(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(updates(dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	w := workerRuntime{dir: dir, ready: true}
+	defer w.clearUploadLocked()
+	stage := func(body string) error {
+		data := []byte("#!/bin/sh\n" + body + "\n")
+		_, _, err := w.stage(t.Context(), nil, segment{Hash: digest(data), Version: "valid", Data: base64.StdEncoding.EncodeToString(data), Last: true})
+		return err
+	}
+	// Both would otherwise produce the expected version after TrimSpace.
+	// The background process inherits stdout after the direct child exits.
+	t.Setenv("RD_PROBE_LOCK", filepath.Join(dir, "probe.lock"))
+	for _, body := range []string{"printf '%65536s\\n' valid", `exec 3>"$RD_PROBE_LOCK"
+flock -x 3 || exit 1
+echo locked >&3
+sleep 5 & echo valid`} {
+		if err := stage(body); err == nil {
+			t.Errorf("accepted invalid version probe %q", body)
+		}
+		if _, err := os.Stat(filepath.Join(updates(dir), "next")); !os.IsNotExist(err) || w.upload != nil || w.staged.Hash != "" {
+			t.Fatal("published unsuccessful probe")
+		}
+	}
+	// The lock is inherited by sleep and released when it stops.
+	f, err := os.Open(os.Getenv("RD_PROBE_LOCK"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if data, err := io.ReadAll(f); err != nil || string(data) != "locked\n" {
+		t.Fatal("test probe did not acquire the lock", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if err != unix.EWOULDBLOCK || time.Now().After(deadline) {
+			t.Fatal("probe left a running child", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := stage("echo valid"); err != nil {
+		t.Fatal("could not stage after failed probes", err)
+	}
+}
+
+func TestExecutableDigestRetriesRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "executable")
+	read := executableDigest(path)
+	if read() != "" {
+		t.Fatal("missing executable has a digest")
+	}
+	data := []byte("running executable")
+	if err := os.WriteFile(path, data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan string, 16)
+	for range cap(results) {
+		go func() { results <- read() }()
+	}
+	for range cap(results) {
+		if <-results != digest(data) {
+			t.Fatal("did not recover from failed read")
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if read() != digest(data) {
+		t.Fatal("lost cached digest")
 	}
 }

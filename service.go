@@ -422,7 +422,7 @@ func waitService(ctx context.Context, dir string, id string) error {
 	deadline := time.Now().Add(12 * time.Second)
 	for {
 		if id != "" {
-			if state, err := hubState(ctx, dir); err == nil && state.ServiceID == id && state.Build == runningDigest() && checkCompatibility(ctx, dir) == nil {
+			if state, err := hubState(ctx, dir); err == nil && state.ServiceID == id && state.Build != "" && state.Build == runningDigest() && checkCompatibility(ctx, dir) == nil {
 				return nil
 			}
 		} else if !hubLocked(dir) {
@@ -1158,7 +1158,7 @@ func diagnose(ctx context.Context, dir, host string) error {
 	} else {
 		fmt.Println("MCP handshake OK")
 	}
-	if status.Build != runningDigest() {
+	if status.Build == "" || status.Build != runningDigest() {
 		issues = append(issues, errors.New("CLI and Hub builds differ; review sessions before restart"))
 	}
 	hashes, err := releaseBuilds(status.Bin, status.Version, status.Build)

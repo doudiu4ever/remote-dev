@@ -225,7 +225,7 @@ func TestStopAfterNaturalExit(t *testing.T) {
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			if err := waitLeader(cmd.Process.Pid); err != nil {
+			if err := WaitLeader(cmd.Process.Pid); err != nil {
 				cmd.Wait()
 				t.Fatal(err)
 			}

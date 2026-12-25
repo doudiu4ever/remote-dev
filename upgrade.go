@@ -11,11 +11,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sys/unix"
 
+	"remote-dev/internal/jobs"
 	"remote-dev/internal/release"
 )
 
@@ -251,10 +253,7 @@ func (w *workerRuntime) stage(ctx context.Context, _ *mcp.CallToolRequest, in se
 		if err != nil || digest(b) != u.hash {
 			return fail()
 		}
-		check, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-		v, err := exec.CommandContext(check, u.f.Name(), "version").Output()
-		if err != nil || strings.TrimSpace(string(v)) != in.Version {
+		if !verifyCandidate(ctx, u.f.Name(), in.Version) {
 			return fail()
 		}
 		if os.Rename(u.f.Name(), filepath.Join(updates(w.dir), "next")) != nil {
@@ -265,6 +264,60 @@ func (w *workerRuntime) stage(ctx context.Context, _ *mcp.CallToolRequest, in se
 	}
 	w.expireAfterIdleLocked()
 	return nil, ack{true}, nil
+}
+
+// verifyCandidate runs under the renewal lock. A malformed version command
+// must not hold the lock by flooding stdout or leaving the pipe open.
+func verifyCandidate(ctx context.Context, path, want string) bool {
+	if jobs.CheckWait() != nil {
+		return false
+	}
+	check, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(check, path, "version")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	cmd.Stdout = w
+	err = cmd.Start()
+	w.Close()
+	if err != nil {
+		return false
+	}
+
+	result := make(chan bool, 1)
+	go func() {
+		// One extra byte beyond the longest valid line including CRLF.
+		data, err := io.ReadAll(io.LimitReader(r, release.MaxVersionBytes+3))
+		version, parseErr := release.ParseVersion(data)
+		match := err == nil && parseErr == nil && version == want
+		if !match {
+			cancel()
+		}
+		result <- match
+	}()
+
+	pid := cmd.Process.Pid
+	if waitErr := jobs.WaitLeader(pid); waitErr != nil {
+		if waitErr != syscall.ECHILD {
+			_ = cmd.Process.Kill()
+		}
+		jobs.FinishWait(cmd, waitErr)
+		return false
+	}
+	var match bool
+	select {
+	case match = <-result:
+	case <-check.Done():
+	case <-time.After(250 * time.Millisecond):
+	}
+	// The leader still owns this process group until FinishWait reaps it.
+	killErr := syscall.Kill(-pid, syscall.SIGKILL)
+	_, err = jobs.FinishWait(cmd, nil)
+	return (killErr == nil || killErr == syscall.ESRCH) && match && err == nil && check.Err() == nil
 }
 
 var errUpgradeSync = errors.New("new Worker running, upgrade directory sync failed")

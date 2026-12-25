@@ -396,6 +396,7 @@ trap - EXIT`
 }
 
 var errSSHAuth = errors.New("SSH authentication rejected; open a new session")
+var errSSHBuild = errors.New("running SSH worker does not match the registered build")
 
 // OpenSSH may be disconnected at the attempt limit before listing methods.
 // A remote shell can also report "Permission denied" after a successful login.
@@ -467,7 +468,7 @@ func (h *hub) startSSH(ctx context.Context, d device, pw []byte, s *hubSession, 
 		}
 	}()
 	if v.Version != d.Version || v.Arch != d.Arch || v.Hash != d.Build {
-		return zero, errors.New("running SSH worker does not match the registered build")
+		return zero, errSSHBuild
 	}
 	// A group can take longer to restore than the SSH idle deadline.
 	// Monitor this candidate through restoration and normal operation.
@@ -709,21 +710,25 @@ func (h *hub) followSSH(host string, s *hubSession, p *peer) {
 		r.mu.RUnlock()
 		_, err = h.startSSH(s.ctx, d, pw, s, nil, false)
 		clear(pw)
-		if errors.Is(err, errSSHAuth) || errors.Is(err, errRootRejected) || errors.Is(err, errOldWorker) {
-			state := "authentication_rejected"
-			if errors.Is(err, errRootRejected) {
-				state = "roots_rejected"
-			}
-			r.mu.Lock()
-			if cur := r.byHost[host]; cur != nil && cur.ctx == s.ctx && r.peers[host] == nil {
-				r.finishAllLocked(host, state)
-			}
-			r.mu.Unlock()
+		var state string
+		switch {
+		case err == nil:
 			return
+		case errors.Is(err, errSSHBuild):
+			state = "build_mismatch"
+		case errors.Is(err, errRootRejected):
+			state = "roots_rejected"
+		case errors.Is(err, errSSHAuth), errors.Is(err, errOldWorker):
+			state = "authentication_rejected"
+		default:
+			continue
 		}
-		if err == nil {
-			return
+		r.mu.Lock()
+		if cur := r.byHost[host]; cur != nil && cur.ctx == s.ctx && r.peers[host] == nil {
+			r.finishAllLocked(host, state)
 		}
+		r.mu.Unlock()
+		return
 	}
 }
 

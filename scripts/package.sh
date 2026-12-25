@@ -2,6 +2,10 @@
 set -euo pipefail
 binaries=(amd64/remote-dev arm64/remote-dev)
 files=("${binaries[@]}" checksums.sha256 VERSION)
+if [[ $1/amd64 -ef $1/arm64 ]]; then
+    echo "architecture directories must be distinct" >&2
+    exit 1
+fi
 for file in "${files[@]}"; do
     if [[ -L $1/$file || ! -f $1/$file ]]; then
         echo "expected a regular file, not a symbolic link: $file" >&2
@@ -14,9 +18,12 @@ sh scripts/check-version.sh - < "$1/VERSION"
     cd -P -- "$1/."
     # Match the installer's checks before replacing an existing package.
     for binary in "${binaries[@]}"; do
-        grep -Eq "^[[:xdigit:]]{64} [ *]$binary$" checksums.sha256 ||
+        grep -aEq "^[[:xdigit:]]{64} [ *]$binary$" checksums.sha256 ||
             { echo "missing checksum for $binary" >&2; exit 1; }
     done
+    # Only the two binaries travel with the manifest in both archives.
+    [[ $(grep -ac '^' checksums.sha256) == "${#binaries[@]}" ]] ||
+        { echo "unexpected entries in checksums.sha256" >&2; exit 1; }
     sha256sum -c checksums.sha256
 )
 # Publish by rename even when TMPDIR is on a different filesystem.

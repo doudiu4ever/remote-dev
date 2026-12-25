@@ -186,6 +186,30 @@ func notYetValid(err error) bool {
 		invalid.Cert != nil && time.Now().Before(invalid.Cert.NotBefore)
 }
 
+// A validity error can mask a wrong name, usage or issuer. Recheck the
+// chain only to decide whether to retry, never to authorize a connection.
+func pendingHubCertificate(cfg *tls.Config, failure *tls.CertificateVerificationError) bool {
+	certs := failure.UnverifiedCertificates
+	var invalid x509.CertificateInvalidError
+	if len(certs) == 0 || !errors.As(failure, &invalid) || invalid.Reason != x509.Expired || invalid.Cert == nil {
+		return false
+	}
+	// The clock may already have caught up since the failed handshake.
+	at := time.Now()
+	if at.Before(invalid.Cert.NotBefore) {
+		at = invalid.Cert.NotBefore
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range certs[1:] {
+		intermediates.AddCert(cert)
+	}
+	_, err := certs[0].Verify(x509.VerifyOptions{
+		Roots: cfg.RootCAs, DNSName: cfg.ServerName, Intermediates: intermediates,
+		CurrentTime: at,
+	})
+	return err == nil
+}
+
 func (c credentials) verify(raw []byte) (*x509.Certificate, error) {
 	cert, err := x509.ParseCertificate(raw)
 	if err != nil {
@@ -255,29 +279,31 @@ func (h *hub) pair(req pairing) (pairReply, error) {
 	return pairReply{"registered", raw}, nil
 }
 
-func pairOnce(ctx context.Context, c credentials, secret, attempt string) (pairReply, error) {
+// The boolean records a verified enrollment channel even when the reply
+// was lost after the Hub bound this request to the device key.
+func pairOnce(ctx context.Context, c credentials, secret, attempt string) (pairReply, bool, error) {
 	var out pairReply
 	cfg, err := c.config(true)
 	if err != nil {
-		return out, err
+		return out, false, err
 	}
 	d := tls.Dialer{Config: cfg, NetDialer: &net.Dialer{Timeout: 8 * time.Second}}
 	conn, err := d.DialContext(ctx, "tcp", c.Address)
 	if err != nil {
-		return out, err
+		return out, false, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	if conn.(*tls.Conn).ConnectionState().NegotiatedProtocol != enrollment {
-		return out, errors.New("unexpected Hub protocol")
+		return out, false, errors.New("unexpected Hub protocol")
 	}
 	conn.SetDeadline(time.Now().Add(8 * time.Second))
 	err = json.NewEncoder(conn).Encode(pairing{c.Host, secret, attempt, c.Key.Public().(ed25519.PublicKey)})
 	if err == nil {
 		err = json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&out)
 	}
-	return out, err
+	return out, true, err
 }
 
 func enroll(ctx context.Context, dir string, inv invitation) error {
@@ -301,26 +327,47 @@ func enroll(ctx context.Context, dir string, inv invitation) error {
 	}
 	fmt.Fprintln(os.Stderr, "Device key SHA256:", digest(pub))
 	c := credentials{inv.Host, inv.Address, inv.Root, key, nil}
-	if _, err := c.config(true); err != nil {
+	cfg, err := c.config(true)
+	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(inv.Deadline))
+	deadline := time.UnixMilli(inv.Deadline)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	// The context timer uses the original delay. A forward clock correction
+	// can put the invitation past its absolute expiry before that timer fires.
+	checkDeadline := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
 	attempt := rand.Text()
-	pending := false
+	retrying, verified := false, false
 	for {
-		reply, err := pairOnce(ctx, c, inv.Secret, attempt)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := checkDeadline(); err != nil {
+			return err
+		}
+		reply, authenticated, err := pairOnce(ctx, c, inv.Secret, attempt)
+		verified = verified || authenticated
+		if err := checkDeadline(); err != nil {
+			return err
 		}
 		if err != nil {
 			var certErr *tls.CertificateVerificationError
 			var netErr net.Error
 			var dialErr *net.OpError
-			if !pending && errors.As(err, &dialErr) && dialErr.Op == "dial" {
+			if !retrying && errors.As(err, &dialErr) && dialErr.Op == "dial" {
 				return err
 			}
-			if errors.As(err, &certErr) || !(errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			if errors.As(err, &certErr) {
+				if !verified || !pendingHubCertificate(cfg, certErr) {
+					return err
+				}
+			} else if !(errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
 				return err
 			}
 			// A lost poll must not abandon the key bound to a pending approval.
@@ -329,16 +376,19 @@ func enroll(ctx context.Context, dir string, inv invitation) error {
 		}
 		switch reply.State {
 		case "pending":
-			pending = true
+			retrying = true
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(min(2*time.Second, max(50*time.Millisecond, time.Until(time.UnixMilli(inv.Deadline))/4))):
+			case <-time.After(min(2*time.Second, max(50*time.Millisecond, time.Until(deadline)/4))):
 			}
 		case "registered":
 			// The invitation is spent. Keep this key and reply until the
 			// local clock catches up or the original enrollment ends.
 			for {
+				if err := checkDeadline(); err != nil {
+					return err
+				}
 				if _, err = c.verify(reply.Cert); err == nil {
 					break
 				}
@@ -352,8 +402,8 @@ func enroll(ctx context.Context, dir string, inv invitation) error {
 				}
 			}
 			c.Cert = reply.Cert
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if err := checkDeadline(); err != nil {
+				return err
 			}
 			return writeJSON(file, c)
 		default:

@@ -338,13 +338,15 @@ func (m *Manager) Start(ctx context.Context, root *os.Root, workspace, alias str
 // CheckWait checks waitid before starting a child that must be reaped.
 // Our own PID is never a child, so a permitted call returns ECHILD.
 func CheckWait() error {
-	if waitLeader(os.Getpid()) != unix.ECHILD {
+	if WaitLeader(os.Getpid()) != unix.ECHILD {
 		return ErrWait
 	}
 	return nil
 }
 
-func waitLeader(pid int) error {
+// WaitLeader waits for a child to exit without reaping it. The caller can
+// signal its group on success and must still call FinishWait to collect it.
+func WaitLeader(pid int) error {
 	return waitChild(pid, unix.WNOWAIT)
 }
 
@@ -359,14 +361,15 @@ func waitChild(pid, flags int) error {
 
 // Reap waits for a started child when the caller needs no exit status.
 func Reap(cmd *exec.Cmd) {
-	finishWait(cmd, waitLeader(cmd.Process.Pid))
+	FinishWait(cmd, WaitLeader(cmd.Process.Pid))
 }
 
-// When waitid(WNOWAIT) observed exit but Go's final wait was denied,
+// FinishWait collects a child after WaitLeader. When exit was observed
+// with waitid(WNOWAIT) but Go's final wait was denied,
 // collect the same child without blocking. Keep the original wait error
 // and missing process state so callers cannot report an invented result.
 // The bool confirms both the initial exit observation and collection.
-func finishWait(cmd *exec.Cmd, observed error) (bool, error) {
+func FinishWait(cmd *exec.Cmd, observed error) (bool, error) {
 	err := cmd.Wait()
 	collected := cmd.ProcessState != nil
 	if observed == nil && !collected && !errors.Is(err, syscall.ECHILD) {
@@ -461,7 +464,7 @@ func (t *task) wait(lifetime context.Context, timeout time.Duration) {
 	// Wait without reaping. Signal the remaining members while the leader's
 	// PID still belongs to this job. No signal is sent once Wait reaps it.
 	pid := t.cmd.Process.Pid
-	waitErr := waitLeader(pid)
+	waitErr := WaitLeader(pid)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if waitErr == nil {
@@ -473,7 +476,7 @@ func (t *task) wait(lifetime context.Context, timeout time.Duration) {
 		t.phase = taskReaping
 		t.mu.Unlock()
 	}
-	_, err := finishWait(t.cmd, waitErr)
+	_, err := FinishWait(t.cmd, waitErr)
 	group := groupGone
 	if waitErr == nil {
 		group = inspectGroup(pid)
